@@ -6,6 +6,9 @@ if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     exit 1
 fi
 
+export PATH="${HOME}/.pyenv/shims:${HOME}/.pyenv/bin:${HOME}/.local/bin:${PATH}"
+SERVICE_PATH="${HOME}/.pyenv/shims:${HOME}/.pyenv/bin:${HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 for cmd in git python3 systemctl; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "Error: required command '$cmd' not found." >&2
@@ -21,6 +24,8 @@ if [[ -x "$REPO_DIR/.venv/bin/python" ]]; then
     PYTHON_BIN="$REPO_DIR/.venv/bin/python"
 elif [[ -x "$REPO_DIR/venv/bin/python" ]]; then
     PYTHON_BIN="$REPO_DIR/venv/bin/python"
+elif [[ -x "${HOME}/.pyenv/shims/python3" ]]; then
+    PYTHON_BIN="${HOME}/.pyenv/shims/python3"
 else
     PYTHON_BIN="$(command -v python3)"
 fi
@@ -51,6 +56,7 @@ StartLimitBurst=5
 Type=simple
 User=${RUN_USER}
 WorkingDirectory=${REPO_DIR}
+Environment="PATH=${SERVICE_PATH}"
 ExecStart=${PYTHON_BIN} -u ${REPO_DIR}/src/__main__.py
 Restart=always
 RestartSec=5
@@ -71,6 +77,7 @@ Wants=network-online.target
 Type=oneshot
 User=${RUN_USER}
 WorkingDirectory=${REPO_DIR}
+Environment="PATH=${SERVICE_PATH}"
 ExecStart=/bin/bash ${REPO_DIR}/deploy/update_bot.sh
 StandardOutput=journal
 StandardError=journal
