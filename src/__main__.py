@@ -14,6 +14,7 @@ from typing import Any, Optional, Union
 
 # Discord
 import discord
+from discord import oggparse
 from discord.ext import commands
 
 # Etc.
@@ -32,6 +33,24 @@ if platform.system() == 'Windows':
 # Uncomment to run locally
 from dotenv import load_dotenv
 load_dotenv(encoding='latin-1')
+
+class BufferedOpusAudio(discord.AudioSource):
+    """In-memory Ogg/Opus AudioSource with zero ffmpeg overhead during playback."""
+
+    def __init__(self, buf: io.BytesIO) -> None:
+        buf.seek(0)
+        self._buf = buf
+        self._packet_iter = oggparse.OggStream(buf).iter_packets()
+
+    def is_opus(self) -> bool:
+        return True
+
+    def read(self) -> bytes:
+        return next(self._packet_iter, b'')
+
+    def cleanup(self) -> None:
+        self._buf.close()
+
 
 # Client class
 class MyClient(commands.Bot):
@@ -269,24 +288,20 @@ class MyClient(commands.Bot):
                 try:
                     pending = self._voice_pending.get(guild_id, 1)
                     speed = self._compute_queue_speed(pending) if auto_speed else 1.0
-                    resolved_path = self.validate_audio_path(file_path)
-                    ffmpeg_options = (
-                        f"-filter:a {self._build_atempo_filter(speed)}"
-                        if abs(speed - 1.0) > 1e-3
-                        else None
-                    )
+                    buf = await self.buffer_audio(file_path, speed=speed)
 
                     voice_client = channel.guild.voice_client
                     if voice_client is None or not voice_client.is_connected():
                         try:
                             voice_client = await channel.connect(timeout=5)
                         except Exception as e:
+                            buf.close()
                             await self.log(f"\tRaised exception connecting to channel. [{e}]")
                             return None
                     elif voice_client.channel is None or voice_client.channel.id != channel.id:
                         await voice_client.move_to(channel)
 
-                    source = discord.FFmpegOpusAudio(resolved_path, options=ffmpeg_options)
+                    source = BufferedOpusAudio(buf)
                     done = asyncio.Event()
                     loop = asyncio.get_running_loop()
                     play_errors = []
@@ -449,10 +464,23 @@ class MyClient(commands.Bot):
         """Convert audio to opus in memory for fast playback (cross-platform)."""
         resolved_path = self.validate_audio_path(path)
 
-        cmd = ["ffmpeg", "-i", resolved_path]
+        cmd = [
+            "ffmpeg",
+            "-i", resolved_path,
+            "-map_metadata", "-1",
+            "-f", "opus",
+            "-c:a", "libopus",
+            "-ar", "48000",
+            "-ac", "2",
+            "-b:a", "128k",
+            "-loglevel", "warning",
+            "-fec", "true",
+            "-packet_loss", "15",
+            "-blocksize", str(discord.FFmpegOpusAudio.BLOCKSIZE),
+        ]
         if abs(speed - 1.0) > 1e-3:
             cmd.extend(["-filter:a", self._build_atempo_filter(speed)])
-        cmd.extend(["-f", "opus", "pipe:1"])
+        cmd.append("pipe:1")
 
         def run_ffmpeg() -> bytes:
             return subprocess.run(
