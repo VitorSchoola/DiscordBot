@@ -1,17 +1,27 @@
 # Native imports
 import os
+import io
+import time
 import shutil
 import re
 import random
 import requests
 import datetime
 import math
-from typing import Optional
+import uuid
+import ipaddress
+import socket
+import urllib.parse
+from pathlib import Path
+from typing import Any, Literal, Optional, Sequence, TypeVar, Union
+
+_T = TypeVar('_T')
 import asyncio
 
 # Discord
 import discord
 from discord.ext import commands
+from pymongo import ReturnDocument
 
 # Image imports
 import PIL.Image
@@ -25,7 +35,7 @@ from gtts import gTTS
 # Etc.
 from thefuzz import fuzz
 
-from googletrans import Translator
+from deep_translator import GoogleTranslator
 
 from emoji import is_emoji
 
@@ -39,62 +49,218 @@ import utils.usersAudioManager as usersAudioManager
 
 
 class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
-    def __init__(self, client):
+    def __init__(self, client: Any) -> None:
         super().__init__()
         self.client = client
+        self._http: requests.Session = requests.Session()
+        self._font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
+        self._breed_cache: dict[str, tuple[float, Any]] = {}
+        self._static_audio_cache: dict[str, AudioSegment] = {}
+        self._currency_fetched_at: float = 0.0
+        self._meme_bases: list[str] = sorted(
+            f for f in os.listdir('Img/Img_in') if f.startswith('base')
+        )
+
+    def _choose_random(self, seq: Sequence[_T]) -> _T:
+        return random.choice(seq)
+
+    def _get_font(self, path: str, size: int) -> ImageFont.FreeTypeFont:
+        key = (path, size)
+        font = self._font_cache.get(key)
+        if font is None:
+            font = ImageFont.truetype(path, size)
+            self._font_cache[key] = font
+        return font
+
+    def _get_cached_breeds(self, cache_key: str, url: str, ttl: int = 86400) -> Any:
+        now = time.monotonic()
+        cached = self._breed_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < ttl:
+            return cached[1]
+        resp = self._http.get(url, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        self._breed_cache[cache_key] = (now, data)
+        return data
+
+    def _get_static_audio(self, path: str) -> AudioSegment:
+        audio = self._static_audio_cache.get(path)
+        if audio is None:
+            audio = AudioSegment.from_mp3(path)
+            self._static_audio_cache[path] = audio
+        return audio
+
+
+    def _validate_public_url(self, url: str) -> str:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ('http', 'https'):
+            raise ValueError('Only http and https URLs are allowed.')
+
+        hostname = parsed.hostname
+        if not hostname:
+            raise ValueError('Invalid URL hostname.')
+
+        host_lower = hostname.lower().rstrip('.')
+        if (
+            host_lower == 'localhost'
+            or host_lower.endswith('.local')
+            or host_lower.endswith('.internal')
+        ):
+            raise ValueError('Access to internal hostnames is forbidden.')
+
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        try:
+            addr_info = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as e:
+            raise ValueError('Could not resolve hostname.') from e
+
+        if not addr_info:
+            raise ValueError('Could not resolve hostname.')
+
+        for entry in addr_info:
+            ip_str = entry[4][0]
+            ip = ipaddress.ip_address(ip_str)
+            checks = [ip]
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                checks.append(ip.ipv4_mapped)
+            for addr in checks:
+                if (
+                    not addr.is_global
+                    or addr.is_private
+                    or addr.is_loopback
+                    or addr.is_link_local
+                    or addr.is_multicast
+                    or addr.is_reserved
+                    or addr.is_unspecified
+                ):
+                    raise ValueError('Access to non-public IP addresses is forbidden.')
+
+        return url
 
 
     def handle_link(
-        self, link: str,
-        max_mb: int = 1, list_extensions=[],
-        img=True, default_name_file=None,
-    ):
+        self, link: Optional[str],
+        max_mb: int = 1, list_extensions: Sequence[str] = (),
+        img: bool = True, default_name_file: Optional[str] = None,
+    ) -> tuple[int, str, Optional[str]]:
         # Check if a link was sent
         if ((link is None) or (link == '')):
             return (-2, 'No file found at link', None)
 
-        # Get file name from link if none was provided
-        r = requests.get(link)
-        if default_name_file:
-            nomeArq = default_name_file
-        else:
-            try:
-                if ('content-disposition' in r.headers.keys()):
-                    d = r.headers['content-disposition']
-                    nomeArq = re.findall("filename=(.+)", d)[0]
-                else:
-                    nomeArq = link.split("/")[-1]
-            except:
-                return (-1, f'Couldnt resolve filetype', None)
+        max_bytes = max_mb * 1024 * 1024
+        normalized_extensions = {ext.lower().lstrip('.') for ext in list_extensions}
 
-        # Checks if file is less than max_mb MB
-        length = int(r.headers.get('Content-Length', 0))
-        if length > max_mb * 1024 * 1024:
-            return (-3, f'File is larger than {max_mb}', None)
-
-        # Saves to auxiliary folder
-        if img:
-            nomeArq = f'Img/Img_aux/{nomeArq}'
-        else:
-            nomeArq = f'Audio/Audio_aux/{nomeArq}'
-
-        # Downloads file
         try:
-            # Write request to a file
-            with open(nomeArq, 'wb') as f:
-                f.write(r.content)
-        except Exception as e:
-            return (-4, f'I couldn\'t save the file. [{e}]', None)
+            current_url = self._validate_public_url(link)
+        except ValueError as e:
+            return (-6, str(e), None)
 
-        if (nomeArq.split('.')[-1] not in list_extensions):
-            os.remove(nomeArq)
+        data = bytearray()
+        content_type = ''
+        response_ok = False
+        max_redirects = 3
+
+        for _ in range(max_redirects + 1):
+            try:
+                with self._http.get(
+                    current_url,
+                    stream=True,
+                    timeout=(5, 10),
+                    allow_redirects=False,
+                ) as r:
+                    if r.status_code in (301, 302, 303, 307, 308):
+                        location = r.headers.get('Location')
+                        if not location:
+                            return (-1, 'Invalid redirect response.', None)
+                        next_url = urllib.parse.urljoin(current_url, location)
+                        try:
+                            current_url = self._validate_public_url(next_url)
+                        except ValueError as e:
+                            return (-6, str(e), None)
+                        continue
+
+                    r.raise_for_status()
+
+                    cl_header = r.headers.get('Content-Length')
+                    if cl_header:
+                        try:
+                            if int(cl_header) > max_bytes:
+                                return (-3, f'File is larger than {max_mb} MB.', None)
+                        except ValueError:
+                            pass
+
+                    content_type = r.headers.get('Content-Type', '')
+
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        data.extend(chunk)
+                        if len(data) > max_bytes:
+                            return (-3, f'File is larger than {max_mb} MB.', None)
+
+                    response_ok = True
+                    break
+            except requests.RequestException:
+                return (-1, 'Could not download file from the provided link.', None)
+
+        if not response_ok:
+            return (-1, 'Too many redirects.', None)
+
+        # Determine and validate extension BEFORE writing to disk
+        ext = ''
+        if default_name_file:
+            base = os.path.basename(default_name_file)
+            if '.' in base:
+                ext = base.rsplit('.', 1)[-1].lower().strip()
+
+        if not ext:
+            url_path = urllib.parse.urlparse(current_url).path
+            base = os.path.basename(url_path)
+            if '.' in base:
+                ext = base.rsplit('.', 1)[-1].lower().strip()
+
+        if not ext and content_type:
+            mime_main = content_type.split(';', 1)[0].strip().lower()
+            if '/' in mime_main:
+                subtype = mime_main.split('/', 1)[1].strip()
+                subtype_map = {
+                    'jpeg': 'jpg',
+                    'mpeg': 'mp3',
+                    'x-wav': 'wav',
+                    'x-flac': 'flac',
+                    'mp4': 'm4a',
+                }
+                ext = subtype_map.get(subtype, subtype)
+
+        if not ext or ext not in normalized_extensions:
             return (-5, 'Invalid file extension.', None)
 
-        return (0, 'OK', nomeArq)
+        # Save using a safe random filename under the auxiliary folder
+        base_dir = Path('Img/Img_aux' if img else 'Audio/Audio_aux')
+        base_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = base_dir / f'{uuid.uuid4().hex}.{ext}'
+        resolved_base = base_dir.resolve()
+        resolved_dest = dest_path.resolve()
+        if not resolved_dest.is_relative_to(resolved_base):
+            return (-4, 'Invalid destination path.', None)
+
+        try:
+            with open(resolved_dest, 'wb') as f:
+                f.write(data)
+        except Exception:
+            return (-4, "I couldn't save the file.", None)
+
+        return (0, 'OK', str(dest_path))
 
 
     # Image aux functions
-    def wrap_text(self, text, width, font, maxLines=4):
+    def wrap_text(
+        self,
+        text: str,
+        width: int,
+        font: ImageFont.FreeTypeFont,
+        maxLines: int = 4,
+    ) -> list[str]:
         text_lines = []
         text_line = []
         lines = text.splitlines()
@@ -123,117 +289,119 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         return text_lines
 
 
-    def createImage(self, imagePath, message1, fontSize1):
+    def createImage(self, imagePath: str, message1: str, fontSize1: int) -> io.BytesIO:
         # Creates Animal Crossing meme
-        img = PIL.Image.open(imagePath)
-        draw = ImageDraw.Draw(img)
-        width, height = img.size
+        with PIL.Image.open(imagePath) as img:
+            draw = ImageDraw.Draw(img)
 
-        msg1 = message1
+            msg1 = message1
 
-        myFont1 = ImageFont.truetype("Img/Img_in/ACFont.otf", fontSize1)
-        myFont2 = ImageFont.truetype("Img/Img_in/emojis.otf", fontSize1)
-        myFont3 = ImageFont.truetype("Img/Img_in/arial.ttf", fontSize1)
+            myFont1 = self._get_font("Img/Img_in/ACFont.otf", fontSize1)
+            myFont2 = self._get_font("Img/Img_in/emojis.otf", fontSize1)
+            myFont3 = self._get_font("Img/Img_in/arial.ttf", fontSize1)
 
-        lines = self.wrap_text(msg1, 1069, myFont1)
+            lines = self.wrap_text(msg1, 1069, myFont1)
 
-        nice_words = [
-            'muit', 'grand', 'gigant', 'fantást',
-            'fantast', 'admir', 'fenom', 'extra',
-            'divin', 'estupe', 'deslum',
-            'magnífic', 'magnific', 'fabulo',
-        ]
+            nice_words = [
+                'muit', 'grand', 'gigant', 'fantást',
+                'fantast', 'admir', 'fenom', 'extra',
+                'divin', 'estupe', 'deslum',
+                'magnífic', 'magnific', 'fabulo',
+            ]
 
-        y_text = 708
-        for line in lines:
-            (_, _, wl, hl) = myFont1.getbbox(line)
-            curW = 425
-            for word in line.split():
-                number = random.randrange(0, 100, 1)
-                if any(x in word.lower() for x in nice_words):
-                    number = 0
-                for letter in word:
-                    if (is_emoji(letter)):
-                        draw.text(
-                            (curW, y_text), letter,
-                            font=myFont2, fill=(140, 112, 0)
-                        )
-                        curW += myFont2.getbbox(letter)[2]
-                    elif (letter == '.'):
-                        draw.text(
-                            (curW, y_text), letter,
-                            font=myFont3, fill=(135, 119, 93)
-                        )
-                        curW += myFont3.getbbox(letter)[2]
-                    else:
-                        if (
-                            letter not in [',', '!', '.', ';', '?']
-                            and number <= 13
-                        ):
+            y_text = 708
+            for line in lines:
+                (_, _, wl, hl) = myFont1.getbbox(line)
+                curW = 425
+                for word in line.split():
+                    number = random.randrange(0, 100, 1)
+                    if any(x in word.lower() for x in nice_words):
+                        number = 0
+                    for letter in word:
+                        if (is_emoji(letter)):
                             draw.text(
                                 (curW, y_text), letter,
-                                font=myFont1, fill=(1, 184, 200)
+                                font=myFont2, fill=(140, 112, 0)
                             )
+                            curW += myFont2.getbbox(letter)[2]
+                        elif (letter == '.'):
+                            draw.text(
+                                (curW, y_text), letter,
+                                font=myFont3, fill=(135, 119, 93)
+                            )
+                            curW += myFont3.getbbox(letter)[2]
+                        else:
+                            if (
+                                letter not in [',', '!', '.', ';', '?']
+                                and number <= 13
+                            ):
+                                draw.text(
+                                    (curW, y_text), letter,
+                                    font=myFont1, fill=(1, 184, 200)
+                                )
+                            else:
+                                draw.text(
+                                    (curW, y_text), letter,
+                                    font=myFont1, fill=(135, 119, 93)
+                                )
+                            curW += myFont1.getbbox(letter)[2]
+                    curW += myFont1.getbbox(' ')[2]
+                y_text += hl
+
+            buf = io.BytesIO()
+            img.save(buf, format='JPEG')
+            buf.seek(0)
+            return buf
+
+
+    def createImage2(self, imagePath: str, message1: str, fontSize1: int) -> io.BytesIO:
+        # Creates Dota+ meme
+        with PIL.Image.open(imagePath) as img:
+            draw = ImageDraw.Draw(img)
+
+            msg1 = message1
+
+            myFont1 = self._get_font("Img/Img_in/Doto.otf", fontSize1)
+            myFont2 = self._get_font("Img/Img_in/emojis.otf", fontSize1)
+            myFont3 = self._get_font("Img/Img_in/arial.ttf", fontSize1)
+
+            lines = self.wrap_text(msg1, 426, myFont1, 9)
+
+            y_text = 220
+            for line in lines:
+                _, _, wl, hl = myFont1.getbbox(line)
+                curW = 35
+                for word in line.split():
+                    for letter in word:
+                        if (is_emoji(letter)):
+                            draw.text(
+                                (curW, y_text), letter,
+                                font=myFont2, fill=(140, 112, 0)
+                            )
+                            curW += myFont2.getbbox(letter)[2]
+                        elif (letter == '.'):
+                            draw.text(
+                                (curW, y_text), letter,
+                                font=myFont3, fill=(135, 119, 93)
+                            )
+                            curW += myFont3.getbbox(letter)[2]
                         else:
                             draw.text(
                                 (curW, y_text), letter,
-                                font=myFont1, fill=(135, 119, 93)
+                                font=myFont1, fill=(135 + 50, 119 + 50, 93 + 50)
                             )
-                        curW += myFont1.getbbox(letter)[2]
-                curW += myFont1.getbbox(' ')[2]
-            y_text += hl
+                            curW += myFont1.getbbox(letter)[2]
+                    curW += myFont1.getbbox(' ')[2]
+                y_text += hl
 
-        img.save('Img/Img_aux/Meme-out.jpg')
-        return 'Img/Img_aux/Meme-out.jpg'
-
-
-    def createImage2(self, imagePath, message1, fontSize1):
-        # Creates Dota+ meme
-        img = PIL.Image.open(imagePath)
-        draw = ImageDraw.Draw(img)
-        width, height = img.size
-
-        msg1 = message1
-
-        myFont1 = ImageFont.truetype("Img/Img_in/Doto.otf", fontSize1)
-        myFont2 = ImageFont.truetype("Img/Img_in/emojis.otf", fontSize1)
-        myFont3 = ImageFont.truetype("Img/Img_in/arial.ttf", fontSize1)
-
-        lines = self.wrap_text(msg1, 426, myFont1, 9)
-
-        y_text = 220
-        for line in lines:
-            _, _, wl, hl = myFont1.getbbox(line)
-            curW = 35
-            for word in line.split():
-                for letter in word:
-                    if (is_emoji(letter)):
-                        draw.text(
-                            (curW, y_text), letter,
-                            font=myFont2, fill=(140, 112, 0)
-                        )
-                        curW += myFont2.getbbox(letter)[2]
-                    elif (letter == '.'):
-                        draw.text(
-                            (curW, y_text), letter,
-                            font=myFont3, fill=(135, 119, 93)
-                        )
-                        curW += myFont3.getbbox(letter)[2]
-                    else:
-                        draw.text(
-                            (curW, y_text), letter,
-                            font=myFont1, fill=(135 + 50, 119 + 50, 93 + 50)
-                        )
-                        curW += myFont1.getbbox(letter)[2]
-                curW += myFont1.getbbox(' ')[2]
-            y_text += hl
-
-        img.save('Img/Img_aux/Meme-out.jpg')
-        return 'Img/Img_aux/Meme-out.jpg'
+            buf = io.BytesIO()
+            img.save(buf, format='JPEG')
+            buf.seek(0)
+            return buf
 
 
     # Audio aux functions
-    def changePitchSeg(self, sound, speed=1.0):
+    def changePitchSeg(self, sound: AudioSegment, speed: float = 1.0) -> AudioSegment:
         alt_sound = sound._spawn(sound.raw_data, overrides={
             "frame_rate": int(sound.frame_rate * speed)
         })
@@ -241,7 +409,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         return alt_sound.set_frame_rate(sound.frame_rate)
 
 
-    def changePitch(self, inFile, outFile, pitchchange):
+    def changePitch(self, inFile: str, outFile: str, pitchchange: float) -> None:
         if (inFile[-4:] == '.mp3'):
             sound = AudioSegment.from_mp3(inFile)
         else:
@@ -254,31 +422,41 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         hipitch_sound = hipitch_sound.set_frame_rate(44100)
 
         if (hipitch_sound.duration_seconds > 10):
-            self.log('\tCropped due to audio being too long.')
+            print('\tCropped due to audio being too long.')
         hipitch_sound[:10000].export(outFile, format="mp3")
 
 
-    def applyWacky(self, inFile, outFile):
+    def applyWackySeg(self, audio: AudioSegment) -> AudioSegment:
+        chunks = []
+        for j in range(0, len(audio), 10):
+            seg = audio[j:j + 10]
+            if len(seg) == 0:
+                continue
+            speed = 1.15 + 0.25 * math.sin(j / (20 * math.pi))
+            chunks.append(self.changePitchSeg(seg, speed).raw_data)
+        if not chunks:
+            return audio
+        return audio._spawn(b"".join(chunks))
+
+    def applyWacky(self, inFile: str, outFile: str) -> None:
         audio = AudioSegment.from_mp3(inFile)
-
-        newAudio = AudioSegment.from_mp3("Audio/Audio_in/Effects/silence.mp3")
-        newAudio = newAudio[:10]
-
-        for j in range(0, int(audio.duration_seconds * 2000), 10):
-            newAudio += self.changePitchSeg(
-                audio[j:j + 10], 1.15 + 0.25 * math.sin(j / (20 * math.pi))
-            )
-
+        newAudio = self.applyWackySeg(audio)
         newAudio.export(outFile, format="mp3")
 
 
-    def applyReverse(self, inFile, outFile):
+    def applyReverse(self, inFile: str, outFile: str) -> None:
         sound = AudioSegment.from_mp3(inFile)
         sound = sound.reverse()
         sound.export(outFile, format="mp3")
 
 
-    def authAudio(self, originalFile, fileName, limit, max_secs=5):
+    def authAudio(
+        self,
+        originalFile: str,
+        fileName: str,
+        limit: float,
+        max_secs: float = 5,
+    ) -> int:
         # Authenticator for audio files.
         # Makes audio hame a max of limit db and not more than max_secs seconds
 
@@ -304,66 +482,52 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         path_file: str,
         pitch_change: float, wacky: bool, reverse: bool,
     ) -> int:
-        # Pitch change
+        if pitch_change == 0 and not wacky and not reverse:
+            return 0
+
         if (pitch_change != 0):
-            pitch_change = float(pitch_change) * 0.1
-            if (pitch_change < -1) or (pitch_change > 1):
+            pitch_val = float(pitch_change) * 0.1
+            if (pitch_val < -1) or (pitch_val > 1):
                 await interaction.followup.send(
                     ("Invalid pitch number. \n"
                      "```Use numbers between -10 and 10 for <pitch_change>```")
                 )
                 await self.client.log("\tInvalid pitch number.")
                 return -1
+        else:
+            pitch_val = 0.0
 
-            self.changePitch(
-                path_file,
-                path_file,
-                pitch_change,
-            )
+        def apply_effects() -> None:
+            sound = AudioSegment.from_file(path_file)
+            if pitch_val != 0.0:
+                new_sample_rate = int(sound.frame_rate * (2.0 ** pitch_val))
+                sound = sound._spawn(
+                    sound.raw_data, overrides={'frame_rate': new_sample_rate}
+                ).set_frame_rate(44100)
+                if sound.duration_seconds > 10:
+                    print('\tCropped due to audio being too long.')
+                sound = sound[:10000]
+            if wacky:
+                sound = self.applyWackySeg(sound)
+            if reverse:
+                sound = sound.reverse()
+            sound.export(path_file, format="mp3")
 
-        # Wacky effect
-        if wacky:
-            self.applyWacky(
-                path_file,
-                path_file,
-            )
-
-        # Reverse effect
-        if reverse:
-            self.applyReverse(
-                path_file,
-                path_file,
-            )
-
+        await asyncio.to_thread(apply_effects)
         return 0
 
 
-    async def playAudio(self, channel, file):
+    async def playAudio(
+        self,
+        channel: Optional[discord.VoiceChannel],
+        file: str,
+    ) -> Optional[discord.VoiceClient]:
         """- Plays audio from path <file> into the <channel>;"""
-        if (channel is not None):
-            buf = await self.client.buffer_audio(file)
-            buf.seek(0)
-            source = discord.FFmpegOpusAudio(buf, pipe=True)
-
-            try:
-                voiceClient = await channel.connect(timeout=5)
-            except Exception as e:
-                await self.client.log(
-                    f"\tUnexpected error connecting to channel: [{e}]."
-                )
-                return
-
-            await self.client.log(f'\tPlaying "{file}" inside channel.')
-            voiceClient.play(source)
-            await self.client.audioDisconnect(voiceClient)
-            return voiceClient
-        else:
-            await self.client.log(f"\tNo channel provided to connect.")
-            return
+        return await self.client.play_audio_in_channel(channel, file)
 
 
     @commands.Cog.listener()
-    async def on_command_error(self, ctx: commands.Context, error):
+    async def on_command_error(self, ctx: commands.Context[Any], error: Exception) -> None:
         """A cog Error Handler for our commands."""
 
         # We don't need to track if the command was not found
@@ -424,7 +588,11 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             )
 
 
-    def parse_s(self, group_obj, com):
+    def parse_s(
+        self,
+        group_obj: Union[discord.app_commands.Group, discord.app_commands.Command[Any, Any, Any]],
+        com: Union[discord.app_commands.Group, discord.app_commands.Command[Any, Any, Any]],
+    ) -> str:
         aux_s = ''
 
         if isinstance(com, discord.app_commands.Group):
@@ -448,8 +616,8 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
 
     async def how_to_use_group(
         self, interaction: discord.Interaction,
-        group_obj,
-    ):
+        group_obj: discord.app_commands.Group,
+    ) -> None:
         author = interaction.user
 
         await self.client.log(
@@ -521,7 +689,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         self, interaction: discord.Interaction,
         command_name: Optional[str] = '',
         hidden: Optional[bool] = True,
-    ):
+    ) -> None:
         await self.client.log_command_call(
             interaction, command_name=command_name,
         )
@@ -644,7 +812,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     async def ping_func(
         self, interaction: discord.Interaction, message: str = '',
         hidden: Optional[bool] = True,
-    ):
+    ) -> None:
         author = await self.client.log_command_call(
             interaction, message=message
         )
@@ -657,6 +825,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
                      f'Pong! [{str(ping*1000)}ms]\n'
                      f'You wrote: {str(message)}'),
             ephemeral=hidden,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
         await self.client.log("\tPong!.")
 
@@ -667,14 +836,19 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     @discord.app_commands.describe(
         attach='Image attachment',
         link='Link to image',
+        style='Rendering style (braille has the highest detail)',
+        spoiler='Hide the image behind a spoiler tag (default: True)',
         hidden='Show the results only for you',
     )
+    @discord.app_commands.checks.cooldown(1, 10.0, key=lambda i: i.user.id)
     async def ascii_imagefy_func(
         self, interaction: discord.Interaction,
         attach: Optional[discord.Attachment] = None,
         link: Optional[str] = None,
+        style: Literal['braille', 'blocks', 'ascii'] = 'braille',
+        spoiler: Optional[bool] = True,
         hidden: Optional[bool] = True,
-    ):
+    ) -> None:
         await self.client.log_command_call(interaction)
         await interaction.response.defer(ephemeral=hidden, thinking=True)
 
@@ -697,14 +871,18 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         # Download of file
         list_extensions = ['png', 'jpg', 'gif', 'jpeg', 'tiff']
         try:
-            (errorCode, errorMess, nomeArq) = self.handle_link(
-                selected_url, max_mb=5, default_name_file=default_name_file, list_extensions=list_extensions,
+            (errorCode, errorMess, nomeArq) = await asyncio.to_thread(
+                self.handle_link,
+                selected_url, 5, list_extensions,
+                True, default_name_file,
             )
         except Exception as e:
+            await self.client.log(f"\tCouldn't handle file in /imagefy. [{e}]")
             await interaction.followup.send(
-                content=f'Couldn\'t handle file. 😔 [{e}]',
+                content="Couldn't handle file. 😔",
                 ephemeral=True,
             )
+            return
         if (errorCode != 0):  # Returned error
             await interaction.followup.send(
                 content=errorMess,
@@ -713,17 +891,34 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             await self.client.log(f'{errorMess}')
             return
 
-        # Obtem as linhas ASCII art da imagem
-        lines = Img2Ascii.ImgToAscii(nomeArq)
+        try:
+            # Obtem as linhas ASCII art da imagem
+            lines = await asyncio.to_thread(
+                Img2Ascii.ImgToAscii, nomeArq, style or 'braille'
+            )
+        except PIL.Image.DecompressionBombError:
+            await interaction.followup.send(
+                content='Image dimensions are too large.',
+                ephemeral=True,
+            )
+            await self.client.log('\tRejected oversized image (DecompressionBombError).')
+            return
+        except Exception as e:
+            await self.client.log(f'\tFailed to convert image to ASCII. [{e}]')
+            await interaction.followup.send(
+                content="Couldn't process this image.",
+                ephemeral=True,
+            )
+            return
+        finally:
+            if nomeArq and os.path.exists(nomeArq):
+                os.remove(nomeArq)
 
-        await interaction.followup.send(
-            f"||{lines[0]}||"
-        )
+        art = lines[0]
+        content = f"||```\n{art}\n```||" if spoiler else f"```\n{art}\n```"
+        await interaction.followup.send(content=content, ephemeral=hidden)
 
         await self.client.log("\tDone.")
-
-        if os.path.exists(nomeArq):
-            os.remove(nomeArq)
 
 
     @discord.app_commands.command(
@@ -739,7 +934,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         self, interaction: discord.Interaction,
         a: int, b: Optional[int] = 0,
         hidden: Optional[bool] = False,
-    ):
+    ) -> None:
         """<a> [b] - Gets a random integer between <a> and [b];
          if b is not given, it's set as 0;"""
         author = await self.client.log_command_call(interaction, a=a, b=b)
@@ -771,7 +966,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     )
     async def loro_func(
         self, interaction: discord.Interaction,
-    ):
+    ) -> None:
         """- O prato é caro, loro;"""
         await self.client.log_command_call(interaction)
         await interaction.response.defer(ephemeral=False, thinking=True)
@@ -783,10 +978,11 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             description='',
         )
 
-        embed.set_image(url='https://i.imgur.com/GNQjcxE.png')
+        file = discord.File('Img/Img_in/loro.gif', filename='loro.gif')
+        embed.set_image(url='attachment://loro.gif')
 
         await interaction.followup.send(
-            embed=embed, ephemeral=False,
+            embed=embed, file=file, ephemeral=False,
         )
         await self.client.log(f"\tDone.")
 
@@ -799,19 +995,25 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         question='What do you want to ask?',
         hidden='Show the results only for you',
     )
+    @discord.app_commands.checks.cooldown(1, 10.0, key=lambda i: i.user.id)
     async def wolfram_func(
         self, interaction: discord.Interaction,
         question: str,
         hidden: Optional[bool] = False,
-    ):
+    ) -> None:
         """<question> - Asks wolfram your question;"""
         await self.client.log_command_call(interaction, question=question)
         await interaction.response.defer(ephemeral=hidden, thinking=True)
 
         try:
-            res = self.client.aux_vars['wolfram'].query(question)
+            res = await asyncio.to_thread(
+                self.client.aux_vars['wolfram'].query, question
+            )
             answer = next(res.results).text
-            await interaction.followup.send(answer)
+            await interaction.followup.send(
+                answer,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
             await self.client.log(f"'\tQuery [{question}] returned [{answer}]")
         except Exception as e:
             await interaction.followup.send(
@@ -831,25 +1033,26 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         message='Hot tip content',
         hidden='Show the results only for you',
     )
+    @discord.app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
     async def dota_func(
         self, interaction: discord.Interaction,
         message: str,
         hidden: Optional[bool] = False,
-    ):
+    ) -> None:
         """\"<message>\" - Creates a Dota+ hot tip;"""
         await self.client.log_command_call(interaction, message=message)
         await interaction.response.defer(ephemeral=hidden, thinking=True)
 
         await self.client.log(f'\tMessage: [{message}]')
 
-        newImage = self.createImage2(
+        new_image_buf = await asyncio.to_thread(
+            self.createImage2,
             'Img/Img_in/DOTAPLUS.jpg', message, 25,
         )
-        with open(newImage, 'rb') as fp:
-            file = discord.File(fp, filename='virus_cavalodetroia.png')
-            await interaction.followup.send(
-                file=file, ephemeral=hidden,
-            )
+        file = discord.File(new_image_buf, filename='virus_cavalodetroia.jpg')
+        await interaction.followup.send(
+            file=file, ephemeral=hidden,
+        )
 
         await self.client.log(f'\tDota image sent to user.')
         return
@@ -863,34 +1066,29 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         message='Text inside chat box',
         hidden='Show the results only for you',
     )
+    @discord.app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
     async def meme_func(
         self, interaction: discord.Interaction,
         message: str,
         hidden: Optional[bool] = False,
-    ):
+    ) -> None:
         await self.client.log_command_call(interaction, message=message)
         await interaction.response.defer(ephemeral=hidden, thinking=True)
 
         await self.client.log(f'\tMessage: [{message}]')
 
-        total_images = len(
-            [
-                file for file in os.listdir('Img/Img_in/')
-                if file.startswith('base')
-            ]
+        base_file = self._choose_random(self._meme_bases)
+        new_image_buf = await asyncio.to_thread(
+            self.createImage,
+            f'Img/Img_in/{base_file}', message, 52
         )
-        random_idx = random.randrange(1, total_images, 1)
-        newImage = self.createImage(
-            f'Img/Img_in/base{random_idx}.jpg', message, 52
+        file = discord.File(new_image_buf, filename='virus_destroi_compiuter.jpg')
+        await interaction.followup.send(
+            file=file, ephemeral=hidden,
         )
-        with open(newImage, 'rb') as fp:
-            file = discord.File(fp, filename='virus_destroi_compiuter.png')
-            await interaction.followup.send(
-                file=file, ephemeral=hidden,
-            )
 
         await self.client.log(f'\tMeme image sent to user.')
-        return 0
+        return
 
 
     @discord.app_commands.command(
@@ -907,7 +1105,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         term: str,
         simple: Optional[bool] = False,
         hidden: Optional[bool] = False,
-    ):
+    ) -> None:
         await self.client.log_command_call(
             interaction, term=term, simple=simple
         )
@@ -921,9 +1119,9 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             return
 
         if simple:
-            (content, img, page) = getWiki.getWikiSimple(term, 5)
+            (content, img, page) = await asyncio.to_thread(getWiki.getWikiSimple, term, 5)
         else:
-            (content, img, page) = getWiki.getWiki(term, 5)
+            (content, img, page) = await asyncio.to_thread(getWiki.getWiki, term, 5)
         if (content == -1):
             await interaction.followup.send(
                 "I didn't find any page. Sorry. 🥲",
@@ -964,12 +1162,14 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     )
     async def dog_list(
         self, interaction: discord.Interaction,
-    ):
+    ) -> None:
         await self.client.log_command_call(interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
 
         urlBreeds = 'https://dog.ceo/api/breeds/list/all'
-        dataBreeds = requests.get(urlBreeds).json()
+        dataBreeds = await asyncio.to_thread(
+            self._get_cached_breeds, 'dog_breeds', urlBreeds
+        )
 
         # Show all breeds
         s = ''
@@ -1001,7 +1201,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         self, interaction: discord.Interaction,
         breed: Optional[str] = '',
         hidden: Optional[bool] = True,
-    ):
+    ) -> None:
         await self.client.log_command_call(interaction, breed=breed)
         await interaction.response.defer(ephemeral=hidden, thinking=True)
 
@@ -1012,7 +1212,9 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         urlGet = None
         if (breed != '' and len(breed) > 1):
             urlBreeds = 'https://dog.ceo/api/breeds/list/all'
-            dataBreeds = requests.get(urlBreeds).json()
+            dataBreeds = await asyncio.to_thread(
+                self._get_cached_breeds, 'dog_breeds', urlBreeds
+            )
 
             nameDog = ''
             for breedS in dataBreeds['message']:
@@ -1031,7 +1233,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             urlGet = "https://dog.ceo/api/breeds/image/random"
             text = "🐕‍🦺 Here's your random dog! 🐩"
 
-        data = requests.get(urlGet).json()
+        data = await asyncio.to_thread(lambda: self._http.get(urlGet, timeout=10).json())
 
         embed = discord.Embed(
             type='rich', title=text,
@@ -1065,12 +1267,14 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     )
     async def cat_list(
         self, interaction: discord.Interaction,
-    ):
+    ) -> None:
         await self.client.log_command_call(interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
 
         urlBreeds = 'https://api.thecatapi.com/v1/breeds'
-        dataBreeds = requests.get(urlBreeds).json()
+        dataBreeds = await asyncio.to_thread(
+            self._get_cached_breeds, 'cat_breeds', urlBreeds
+        )
 
         s = ''
         for item in [breed['name'] for breed in dataBreeds]:
@@ -1100,7 +1304,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         self, interaction: discord.Interaction,
         breed: str = '',
         hidden: Optional[bool] = True,
-    ):
+    ) -> None:
         await self.client.log_command_call(interaction, breed=breed)
         await interaction.response.defer(ephemeral=hidden, thinking=True)
 
@@ -1109,7 +1313,9 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         urlGet = None
         if (breed != "" and len(breed) > 1):
             urlBreeds = 'https://api.thecatapi.com/v1/breeds'
-            dataBreeds = requests.get(urlBreeds).json()
+            dataBreeds = await asyncio.to_thread(
+                self._get_cached_breeds, 'cat_breeds', urlBreeds
+            )
 
             idCat = ''
             nameCat = 'random'
@@ -1138,7 +1344,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             urlGet = "https://api.thecatapi.com/v1/images/search"
             text = "🐈‍⬛ Here's your random cat! 🐈"
 
-        data = requests.get(urlGet).json()
+        data = await asyncio.to_thread(lambda: self._http.get(urlGet, timeout=10).json())
 
         embed = discord.Embed(
             type='rich', title=text,
@@ -1167,9 +1373,10 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     )
     @discord.app_commands.describe(
     )
+    @discord.app_commands.checks.cooldown(1, 3.0, key=lambda i: i.user.id)
     async def audio_chovendo_func(
         self, interaction: discord.Interaction,
-    ):
+    ) -> None:
         """- Plays a random \"CHOVENDO\" audio from the audio list;"""
         await self.client.log_command_call(interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -1219,42 +1426,14 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     @discord.app_commands.describe(
         who='Quem???'
     )
+    @discord.app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
     async def audio_cebolinha_func(
         self, interaction: discord.Interaction,
         who: str,
-    ):
+    ) -> None:
         await self.client.log_command_call(interaction, who=who)
         await interaction.response.defer(ephemeral=True, thinking=True)
         channel = self.client.get_channel(interaction)
-
-        try:
-            tts = gTTS(text=who, lang='pt', slow=False)
-        except Exception as e:
-            await interaction.followup.send(
-                'Problem connecting to Google\'s TTS API. Try again later.',
-                ephemeral=True,
-            )
-            await self.client.log(
-                f'\tProblem connecting to Google\'s TTS API. [{e}]'
-            )
-            return
-        tts.save('Audio/Audio_aux/TTS/CebolaTTS.mp3')
-
-        await self.client.log(f"\tQuem está morto? {who}.")
-
-        song = AudioSegment.from_mp3("Audio/Audio_aux/TTS/CebolaTTS.mp3") - 6
-        song2 = AudioSegment.from_mp3("Audio/Audio_in/Effects/cebolinha.mp3")
-
-        Tuts = AudioSegment.from_mp3("Audio/Audio_in/Effects/Tuts.mp3")
-        Tuts = Tuts * math.ceil(
-            song.duration_seconds / Tuts.duration_seconds
-        )
-        song = song.overlay(Tuts)
-
-        estaMorto = song2[-1300:]
-        audio = song + estaMorto
-
-        audio.export("Audio/Audio_aux/Cebolitos.mp3", format="mp3")
 
         if (channel is None):
             await interaction.followup.send(
@@ -1263,10 +1442,52 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             await self.client.log("\tNot in a voice channel")
             return
 
-        await self.playAudio(channel, 'Audio/Audio_aux/Cebolitos.mp3')
-        await interaction.followup.send(
-            'Playing audio', ephemeral=True,
-        )
+        uid = uuid.uuid4().hex
+        tts_path = f'Audio/Audio_aux/TTS/cebola_{uid}.mp3'
+        out_path = f'Audio/Audio_aux/cebolitos_{uid}.mp3'
+        os.makedirs('Audio/Audio_aux/TTS', exist_ok=True)
+        os.makedirs('Audio/Audio_aux', exist_ok=True)
+
+        try:
+            def build_cebolinha() -> None:
+                tts = gTTS(text=who, lang='pt', slow=False)
+                tts.save(tts_path)
+
+                song = AudioSegment.from_mp3(tts_path) - 6
+                song2 = self._get_static_audio("Audio/Audio_in/Effects/cebolinha.mp3")
+
+                tuts = self._get_static_audio("Audio/Audio_in/Effects/Tuts.mp3")
+                tuts = tuts * math.ceil(
+                    song.duration_seconds / tuts.duration_seconds
+                )
+                song = song.overlay(tuts)
+
+                esta_morto = song2[-1300:]
+                audio = song + esta_morto
+                audio.export(out_path, format="mp3")
+
+            try:
+                await asyncio.to_thread(build_cebolinha)
+            except Exception as e:
+                await interaction.followup.send(
+                    'Problem connecting to Google\'s TTS API. Try again later.',
+                    ephemeral=True,
+                )
+                await self.client.log(
+                    f'\tProblem connecting to Google\'s TTS API. [{e}]'
+                )
+                return
+
+            await self.client.log(f"\tQuem está morto? {who}.")
+
+            await self.playAudio(channel, out_path)
+            await interaction.followup.send(
+                'Playing audio', ephemeral=True,
+            )
+        finally:
+            for tmp_file in (tts_path, out_path):
+                if os.path.exists(tmp_file):
+                    os.remove(tmp_file)
 
 
     # AUDIO GROUP #
@@ -1286,7 +1507,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     async def audio_list_func(
         self, interaction: discord.Interaction,
         hidden: Optional[bool] = True,
-    ):
+    ) -> None:
         await self.client.log_command_call(interaction)
         await interaction.response.defer(ephemeral=hidden, thinking=True)
 
@@ -1322,8 +1543,8 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         self, interaction: discord.Interaction,
         name: str, how_many: Optional[int] = 3,
         hidden: Optional[bool] = True,
-    ):
-        async def create_embed(key):
+    ) -> None:
+        async def create_embed(key: str) -> discord.Embed:
             creator = self.client.aux_vars["audioInfos"][key][0]
             date = self.client.aux_vars["audioInfos"][key][1]
 
@@ -1380,11 +1601,12 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         attach='Audio attachment',
         link='Link to audio',
     )
+    @discord.app_commands.checks.cooldown(1, 15.0, key=lambda i: i.user.id)
     async def audio_change_func(
         self, interaction: discord.Interaction,
         attach: Optional[discord.Attachment] = None,
         link: Optional[str] = None,
-    ):
+    ) -> None:
         """[link] - Changes the audio played when you enter a
         voice channel. Uses link if provided,
         or attached file if link is not provided;"""
@@ -1418,15 +1640,18 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             "vox", "wav", "wma", "wv", "webm", "8svx", "cda",
         ]
         try:
-            (errorCode, errorMess, nomeArq) = self.handle_link(
-                selected_url, max_mb=1, list_extensions=listExtensions, default_name_file=default_name_file,
-                img=False,
+            (errorCode, errorMess, nomeArq) = await asyncio.to_thread(
+                self.handle_link,
+                selected_url, 1, listExtensions,
+                False, default_name_file,
             )
         except Exception as e:
+            await self.client.log(f"\tCouldn't handle file in /audio change. [{e}]")
             await interaction.followup.send(
-                content=f'Couldn\'t handle file. 😔 [{e}]',
+                content="Couldn't handle file. 😔",
                 ephemeral=True,
             )
+            return
         if (errorCode != 0):  # Returned error
             await interaction.followup.send(
                 content=errorMess, ephemeral=True
@@ -1434,19 +1659,21 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             await self.client.log(f'\t{errorMess}')
             return
 
-        # Checks if the audio is valid and puts it's peak volume at -30dB
-        await self.client.log('Authenticating audio')
-        res = self.authAudio(
-            originalFile=nomeArq,
-            fileName=f"Audio/Users/{author.id}.mp3",
-            limit=30, max_secs=5
-        )
-
-
-        await self.client.log('Authenticated audio')
-        if nomeArq != f"Audio/Users/{author.id}.mp3":
-            await self.client.log('Removing previous audio from folder')
-            os.remove(nomeArq)
+        user_audio_path = f"Audio/Users/{author.id}.mp3"
+        try:
+            # Checks if the audio is valid and puts it's peak volume at -30dB
+            await self.client.log('Authenticating audio')
+            res = await asyncio.to_thread(
+                self.authAudio,
+                nomeArq,
+                user_audio_path,
+                30, 5
+            )
+            await self.client.log('Authenticated audio')
+        finally:
+            if nomeArq and nomeArq != user_audio_path and os.path.exists(nomeArq):
+                await self.client.log('Removing previous audio from folder')
+                os.remove(nomeArq)
 
         # Confirmação de áudio
         if (res == -1):
@@ -1495,7 +1722,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     )
     async def audio_remove_func(
         self, interaction: discord.Interaction,
-    ):
+    ) -> None:
         author = await self.client.log_command_call(interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
 
@@ -1529,16 +1756,25 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         attach='Audio attachment',
         link='Link to audio',
     )
+    @discord.app_commands.checks.cooldown(1, 15.0, key=lambda i: i.user.id)
     async def audio_add_func(
         self, interaction: discord.Interaction,
         name: str,
         attach: Optional[discord.Attachment] = None,
         link: Optional[str] = None,
-    ):
+    ) -> None:
         author = await self.client.log_command_call(interaction, name=name)
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        nameFile = name.lower()
+        nameFile = name.lower().strip()
+        if not re.fullmatch(r'[a-z0-9_-]{1,32}', nameFile):
+            await interaction.followup.send(
+                "Invalid audio name! Use only letters, numbers, '_' or '-' (1-32 characters).",
+                ephemeral=True,
+            )
+            await self.client.log(f"\tInvalid audio name rejected: [{nameFile}]")
+            return
+
         if (nameFile + '.mp3' in self.client.aux_vars['audioInfos'].keys()):
             await interaction.followup.send(
                 "Audio name already in use!", ephemeral=True,
@@ -1573,15 +1809,18 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             "vox", "wav", "wma", "wv", "webm", "8svx", "cda"
         ]
         try:
-            (errorCode, errorMess, nomeArq) = self.handle_link(
-                selected_url, max_mb=2, list_extensions=listExtensions, default_name_file=default_name_file,
-                img=False,
+            (errorCode, errorMess, nomeArq) = await asyncio.to_thread(
+                self.handle_link,
+                selected_url, 2, listExtensions,
+                False, default_name_file,
             )
         except Exception as e:
+            await self.client.log(f"\tCouldn't handle file in /audio add. [{e}]")
             await interaction.followup.send(
-                content=f'Couldn\'t handle file. 😔 [{e}]',
+                content="Couldn't handle file. 😔",
                 ephemeral=True,
             )
+            return
         if (errorCode != 0):  # Returned error
             await interaction.followup.send(
                 content=errorMess, ephemeral=True,
@@ -1589,59 +1828,63 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             await self.client.log(f'{errorMess}')
             return
 
-        # Verifica se o áudio é válido e o coloca em -30dB
-        res = self.authAudio(
-            originalFile=nomeArq,
-            fileName=f'{nameFile}.mp3',
-            limit=30, max_secs=7,
-        )
-
-        if nomeArq != f'{nameFile}.mp3':
-            os.remove(nomeArq)
-
-        # Confirmação de áudio
-        if (res == -1):
-            await interaction.followup.send(
-                "Invalid audio. Did you send an audio file?.",
-                ephemeral=True,
-            )
-            await self.client.log(
-                "\tInvalid audio. Couldn't read audio file with library."
-            )
-            return
-        elif (res == -2):
-            await interaction.followup.send(
-                "Invalid audio. It's more than 7 seconds long.",
-                ephemeral=True
-            )
-            await self.client.log(
-                "\tInvalid audio. It's more than 7 seconds long."
-            )
-            return
-        else:
-            stringAudio = listAudioManager.convertAudioToString(
-                f'{nameFile}.mp3'
+        temp_out = f'Audio/Audio_aux/add_{uuid.uuid4().hex}.mp3'
+        dest_path = f'Audio/Audio_in/{nameFile}.mp3'
+        try:
+            # Verifica se o áudio é válido e o coloca em -30dB
+            res = await asyncio.to_thread(
+                self.authAudio,
+                nomeArq,
+                temp_out,
+                30, 7,
             )
 
-            os.replace(
-                f'{nameFile}.mp3', f'Audio/Audio_in/{nameFile.lower()}.mp3'
-            )
-            nameFile = nameFile.lower()
+            # Confirmação de áudio
+            if (res == -1):
+                await interaction.followup.send(
+                    "Invalid audio. Did you send an audio file?.",
+                    ephemeral=True,
+                )
+                await self.client.log(
+                    "\tInvalid audio. Couldn't read audio file with library."
+                )
+                return
+            elif (res == -2):
+                await interaction.followup.send(
+                    "Invalid audio. It's more than 7 seconds long.",
+                    ephemeral=True
+                )
+                await self.client.log(
+                    "\tInvalid audio. It's more than 7 seconds long."
+                )
+                return
+            else:
+                stringAudio = await asyncio.to_thread(
+                    listAudioManager.convertAudioToString,
+                    temp_out,
+                )
 
-            post = listAudioManager.addToDb(
-                self.client.dbs['db_audios'], f'{nameFile}.mp3',
-                stringAudio, f'{author.id}',
-            )
-            self.client.aux_vars['audioInfos'][post['Name']] = \
-                [post['Creator'], post['date']]
+                os.makedirs('Audio/Audio_in', exist_ok=True)
+                os.replace(temp_out, dest_path)
 
-            await interaction.followup.send(
-                f"Done! Added audio [{str(nameFile)}] to our database."
-            )
-            await self.client.log(
-                f'\tDone. Added {nameFile}.'
-            )
-            return
+                post = listAudioManager.addToDb(
+                    self.client.dbs['db_audios'], f'{nameFile}.mp3',
+                    stringAudio, f'{author.id}',
+                )
+                self.client.aux_vars['audioInfos'][post['Name']] = \
+                    [post['Creator'], post['date']]
+
+                await interaction.followup.send(
+                    f"Done! Added audio [{str(nameFile)}] to our database."
+                )
+                await self.client.log(
+                    f'\tDone. Added {nameFile}.'
+                )
+                return
+        finally:
+            for tmp_file in (nomeArq, temp_out):
+                if tmp_file and os.path.exists(tmp_file):
+                    os.remove(tmp_file)
 
 
     @audio_group.command(
@@ -1654,24 +1897,30 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     async def audio_delete_func(
         self, interaction: discord.Interaction,
         name: str,
-    ):
+    ) -> None:
         author = await self.client.log_command_call(interaction, name=name)
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        nameFile = name.lower() if name.endswith('.mp3') \
-            else f'{name.lower()}.mp3'
+        nameFile = name.lower().strip()
+        if not nameFile.endswith('.mp3'):
+            nameFile = f'{nameFile}.mp3'
+
+        if '/' in nameFile or '\\' in nameFile or '..' in nameFile:
+            await interaction.followup.send("Invalid audio name!", ephemeral=True)
+            await self.client.log(f"\tInvalid audio name on delete: [{nameFile}]")
+            return
 
         if (nameFile not in self.client.aux_vars['audioInfos'].keys()):
-            await author.send("Audio name isn't in our database!")
+            await interaction.followup.send("Audio name isn't in our database!", ephemeral=True)
             await self.client.log("\tAudio name isn't in our database!")
             return
         else:  # Audio exists - Check owner
             if (
                 not await self.client.validate_admin(interaction)
-                and self.client.aux_vars['audioInfos'][nameFile]['Creator']
-                != author.id
+                and str(self.client.aux_vars['audioInfos'][nameFile][0])
+                != str(author.id)
             ):
-                interaction.followup.send(
+                await interaction.followup.send(
                     "You can't delete this audio", ephemeral=True,
                 )
                 await self.client.log("\tYou can't delete this audio")
@@ -1707,6 +1956,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         random='Gets random audio. <audio_name> is ignored if provided.',
         user='Plays user audio. <audio_name> is ignored if provided.'
     )
+    @discord.app_commands.checks.cooldown(1, 3.0, key=lambda i: i.user.id)
     async def audio_play_func(
         self, interaction: discord.Interaction,
         audio_name: Optional[str] = '',
@@ -1715,7 +1965,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         reverse: Optional[bool] = False,
         random: Optional[bool] = False,
         user: Optional[discord.User] = None,
-    ):
+    ) -> None:
         await self.client.log_command_call(
             interaction, audio_name=audio_name, pitch_change=pitch_change,
             wacky=wacky, reverse=reverse, random=random, user=user,
@@ -1727,7 +1977,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             random = True
 
         # Gets channel
-        channel = interaction.user.voice.channel
+        channel = interaction.user.voice.channel if interaction.user.voice else None
         if (channel is None):
             await interaction.followup.send(
                 "You're not in a voice channel.",
@@ -1739,10 +1989,8 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         if user:
             audio_name = f'{str(user.id)}.mp3'
         elif random:
-            audio_name = listAudioManager.getRandomAudio(
-                self.client.dbs['db_audios']
-            ).lower()[:-4]
-            if (audio_name == -1):
+            audio_keys = list(self.client.aux_vars['audioInfos'].keys())
+            if not audio_keys:
                 await interaction.followup.send(
                     'Unexpected error when obtaining audio.',
                     ephemeral=True,
@@ -1751,6 +1999,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
                     "\tUnexpected error when obtaining audio."
                 )
                 return
+            audio_name = self._choose_random(audio_keys).lower()[:-4]
 
         if user:
             downloaded_file = self.client.checkForAudio(
@@ -1787,38 +2036,44 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             )
             return
 
-        # Move to aux, to preprocess audio
-        if user:
-            shutil.copy(
-                f'Audio/Users/{audio_name}',
-                f'Audio/Audio_aux/{audio_name}',
-            )
-        else:
-            shutil.copy(
-                f'Audio/Audio_in/{audio_name}',
-                f'Audio/Audio_aux/{audio_name}',
-            )
-
-        res = await self.process_audio(
-            interaction=interaction,
-            path_file=f'Audio/Audio_aux/{audio_name}',
-            pitch_change=pitch_change,
-            wacky=wacky,
-            reverse=reverse,
-        )
-
-        if res == -1:
+        src_audio_path = f'Audio/Users/{audio_name}' if user else f'Audio/Audio_in/{audio_name}'
+        if pitch_change == 0 and not wacky and not reverse:
+            await self.playAudio(channel, src_audio_path)
             await interaction.followup.send(
-                'Error processing audio', ephemeral=True,
+                'Done!', ephemeral=True,
             )
-            await self.client.log('\tError processing audio')
+            await self.client.log('\tDone!')
             return
 
-        await self.playAudio(channel, f'Audio/Audio_aux/{audio_name}')
-        await interaction.followup.send(
-            'Done!', ephemeral=True,
-        )
-        await self.client.log('\tDone!')
+        # Copy to unique aux path to preprocess audio safely
+        temp_audio_path = f'Audio/Audio_aux/play_{uuid.uuid4().hex}.mp3'
+        os.makedirs('Audio/Audio_aux', exist_ok=True)
+        try:
+            shutil.copy(src_audio_path, temp_audio_path)
+
+            res = await self.process_audio(
+                interaction=interaction,
+                path_file=temp_audio_path,
+                pitch_change=pitch_change,
+                wacky=wacky,
+                reverse=reverse,
+            )
+
+            if res == -1:
+                await interaction.followup.send(
+                    'Error processing audio', ephemeral=True,
+                )
+                await self.client.log('\tError processing audio')
+                return
+
+            await self.playAudio(channel, temp_audio_path)
+            await interaction.followup.send(
+                'Done!', ephemeral=True,
+            )
+            await self.client.log('\tDone!')
+        finally:
+            if os.path.exists(temp_audio_path):
+                os.remove(temp_audio_path)
 
 
     # TTS GROUP #
@@ -1840,6 +2095,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         wacky='Applies wacky effect on TTS',
         reverse='Reverses TTS',
     )
+    @discord.app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
     async def tts_play_func(
         self, interaction: discord.Interaction,
         message: str,
@@ -1847,7 +2103,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         pitch_change: Optional[float] = 0.,
         wacky: Optional[bool] = False,
         reverse: Optional[bool] = False,
-    ):
+    ) -> None:
         await self.client.log_command_call(
             interaction, message=message, language=language,
             pitch_change=pitch_change, wacky=wacky, reverse=reverse,
@@ -1879,49 +2135,59 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
                 fratio_comp = max(fratio_1, fratio_2)
 
                 if (fratio_comp > fratio):
+                    fratio = fratio_comp
                     language = key
                     approx_lang = True
 
-        # Create the TTS
+        uid = uuid.uuid4().hex
+        raw_tts_path = f'Audio/Audio_aux/tts_{uid}.mp3'
+        proc_tts_path = f'Audio/Audio_aux/ptts_{uid}.mp3'
+        os.makedirs('Audio/Audio_aux', exist_ok=True)
+
         try:
-            tts = gTTS(text=message, lang=language, slow=False)
-        except Exception as e:
+            # Create the TTS
+            try:
+                def save_tts() -> None:
+                    tts = gTTS(text=message, lang=language, slow=False)
+                    tts.save(raw_tts_path)
+
+                await asyncio.to_thread(save_tts)
+            except Exception as e:
+                await interaction.followup.send(
+                    'Problem connecting to Google\'s TTS API. Try again later.',
+                    ephemeral=True
+                )
+                await self.client.log(
+                    f'\tProblem connecting to Google\'s TTS API. [{e}]'
+                )
+                return
+
+            shutil.copy(raw_tts_path, proc_tts_path)
+
+            res = await self.process_audio(
+                interaction=interaction,
+                path_file=proc_tts_path,
+                pitch_change=pitch_change,
+                wacky=wacky,
+                reverse=reverse,
+            )
+
+            if res == -1:
+                await interaction.followup.send(
+                    'Error processing audio', ephemeral=True,
+                )
+                await self.client.log('\tError processing audio')
+                return
+
+            await self.playAudio(channel, proc_tts_path)
             await interaction.followup.send(
-                'Problem connecting to Google\'s TTS API. Try again later.',
-                ephemeral=True
+                f'{"[Assuming language]"*approx_lang} Playing audio in {language}',
+                ephemeral=True,
             )
-            await self.client.log(
-                f'\tProblem connecting to Google\'s TTS API. [{e}]'
-            )
-            return
-
-        tts.save('Audio/Audio_aux/TTS.mp3')
-
-        shutil.copy(
-            f'Audio/Audio_aux/TTS.mp3',
-            f'Audio/Audio_aux/pTTS.mp3',
-        )
-
-        res = await self.process_audio(
-            interaction=interaction,
-            path_file=f'Audio/Audio_aux/pTTS.mp3',
-            pitch_change=pitch_change,
-            wacky=wacky,
-            reverse=reverse,
-        )
-
-        if res == -1:
-            await interaction.followup.send(
-                'Error processing audio', ephemeral=True,
-            )
-            await self.client.log('\tError processing audio')
-            return
-
-        await self.playAudio(channel, 'Audio/Audio_aux/pTTS.mp3')
-        await interaction.followup.send(
-            f'{"[Assuming language]"*approx_lang} Playing audio in {language}',
-            ephemeral=True,
-        )
+        finally:
+            for tmp_file in (raw_tts_path, proc_tts_path):
+                if os.path.exists(tmp_file):
+                    os.remove(tmp_file)
 
 
     @tts_group.command(
@@ -1937,6 +2203,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         wacky='Applies wacky effect on TTS',
         reverse='Reverses TTS',
     )
+    @discord.app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
     async def tts_translate_func(
         self, interaction: discord.Interaction,
         message: str,
@@ -1946,7 +2213,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         pitch_change: Optional[float] = 0.,
         wacky: Optional[bool] = False,
         reverse: Optional[bool] = False,
-    ):
+    ) -> None:
         await self.client.log_command_call(
             interaction, message=message, say_it=say_it,
             language_from=language_from, language_to=language_to,
@@ -1969,37 +2236,45 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             src_nm = self.client.aux_vars['language_list'][src_key]
         else:
             fratio = 0
+            src_key = 'pt'
+            src_nm = self.client.aux_vars['language_list']['pt']
             for key, value in all_lgs_tp:
                 fratio_1 = fuzz.ratio(language_from, key.lower())
                 fratio_2 = fuzz.ratio(language_from, value.lower())
                 fratio_comp = max(fratio_1, fratio_2)
 
                 if (fratio_comp > fratio):
+                    fratio = fratio_comp
                     src_key = key
                     src_nm = value
                     approx_lang_from = True
 
         # Check if language_to is available. If not, get closer match
-        if language_from in all_lgs:
+        if language_to in all_lgs:
             dst_key = language_to
             dst_nm = self.client.aux_vars['language_list'][dst_key]
         else:
             fratio = 0
+            dst_key = 'en'
+            dst_nm = self.client.aux_vars['language_list']['en']
             for key, value in all_lgs_tp:
                 fratio_1 = fuzz.ratio(language_to, key.lower())
                 fratio_2 = fuzz.ratio(language_to, value.lower())
                 fratio_comp = max(fratio_1, fratio_2)
 
                 if (fratio_comp > fratio):
+                    fratio = fratio_comp
                     dst_key = key
                     dst_nm = value
                     approx_lang_to = True
 
-        translator = Translator()
+        lang_map = {'zh-cn': 'zh-CN', 'zh-tw': 'zh-TW'}
+        tr_src = lang_map.get(src_key, src_key)
+        tr_dst = lang_map.get(dst_key, dst_key)
 
         try:
-            translation = translator.translate(
-                message, src=src_key, dest=dst_key
+            translated_text = await asyncio.to_thread(
+                lambda: GoogleTranslator(source=tr_src, target=tr_dst).translate(message)
             )
         except Exception as e:
             await interaction.followup.send(
@@ -2020,15 +2295,16 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             msg += '[Aproximated language_to]\n'
             await self.client.log('\t[Aproximated language_to]')
         msg += (f"```Original from {src_nm}: {message}\n"
-                f"To {dst_nm}: {translation.text}```")
+                f"To {dst_nm}: {translated_text}```")
         await self.client.log(f"\tOriginal from {src_nm}: {message}")
-        await self.client.log(f"\tTo {dst_nm}: {translation.text}")
+        await self.client.log(f"\tTo {dst_nm}: {translated_text}")
 
         # Message already translated, if not "say_it", we're done
         if not say_it:
             await interaction.followup.send(
                 msg,
                 ephemeral=False,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
 
@@ -2039,52 +2315,64 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             await interaction.followup.send(
                 f"{msg}\nYou're not in a voice channel!",
                 ephemeral=False,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             await self.client.log("\tNot in a voice channel")
             return
 
-        # Create the TTS
+        uid = uuid.uuid4().hex
+        raw_tts_path = f'Audio/Audio_aux/tr_tts_{uid}.mp3'
+        proc_tts_path = f'Audio/Audio_aux/ptr_tts_{uid}.mp3'
+        os.makedirs('Audio/Audio_aux', exist_ok=True)
+
         try:
-            tts = gTTS(text=translation.text, lang=language_to, slow=False)
-        except Exception as e:
+            # Create the TTS
+            try:
+                def save_tr_tts() -> None:
+                    tts = gTTS(text=translated_text, lang=dst_key, slow=False)
+                    tts.save(raw_tts_path)
+
+                await asyncio.to_thread(save_tr_tts)
+            except Exception as e:
+                await interaction.followup.send(
+                    (f'{msg}\n'
+                     'Problem connecting to Google\'s TTS API. Try again later.'),
+                    ephemeral=False,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                await self.client.log(
+                    f'\tProblem connecting to Google\'s TTS API. [{e}]'
+                )
+                return
+
+            shutil.copy(raw_tts_path, proc_tts_path)
+
+            res = await self.process_audio(
+                interaction=interaction,
+                path_file=proc_tts_path,
+                pitch_change=pitch_change,
+                wacky=wacky,
+                reverse=reverse,
+            )
+
+            if res == -1:
+                await interaction.followup.send(
+                    'Error processing audio', ephemeral=True,
+                )
+                await self.client.log('\tError processing audio')
+                return
+
+            await self.playAudio(channel, proc_tts_path)
             await interaction.followup.send(
-                (f'{msg}\n'
-                 'Problem connecting to Google\'s TTS API. Try again later.'),
+                f'{msg}\nDone"',
                 ephemeral=False,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
-            await self.client.log(
-                f'\tProblem connecting to Google\'s TTS API. [{e}]'
-            )
-            return
-
-        tts.save('Audio/Audio_aux/TranslateTTS.mp3')
-
-        shutil.copy(
-            'Audio/Audio_aux/TranslateTTS.mp3',
-            'Audio/Audio_aux/pTranslateTTS.mp3',
-        )
-
-        res = await self.process_audio(
-            interaction=interaction,
-            path_file='Audio/Audio_aux/pTranslateTTS.mp3',
-            pitch_change=pitch_change,
-            wacky=wacky,
-            reverse=reverse,
-        )
-
-        if res == -1:
-            await interaction.followup.send(
-                'Error processing audio', ephemeral=True,
-            )
-            await self.client.log('\tError processing audio')
-            return
-
-        await self.playAudio(channel, 'Audio/Audio_aux/pTranslateTTS.mp3',)
-        await interaction.followup.send(
-            f'{msg}\nDone"',
-            ephemeral=False,
-        )
-        await self.client.log(f'\tDone!')
+            await self.client.log(f'\tDone!')
+        finally:
+            for tmp_file in (raw_tts_path, proc_tts_path):
+                if os.path.exists(tmp_file):
+                    os.remove(tmp_file)
 
 
     # STANDALONE COUNT FUNCTIONS #
@@ -2096,38 +2384,35 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     )
     async def panda_func(
         self, interaction: discord.Interaction,
-    ):
+    ) -> None:
         """- Don't use this command 🐼;"""
         await self.client.log_command_call(interaction)
         await interaction.response.defer(ephemeral=False, thinking=True)
 
         posts = self.client.dbs['db_users'].posts
-        query = {"tag": "counterPharmercy"}
-        dbPharmercy = posts.find_one(query)
-        if (dbPharmercy is not None):
-            counter = int(dbPharmercy["valor"]) + 1
-            posts.delete_one(query)
-        else:
-            counter = 1
-
-        post = {
-            "tag": "counterPharmercy",
-            "valor": counter,
-            "date": datetime.datetime.utcnow(),
-        }
-        posts = self.client.dbs['db_users'].posts
-        posts.insert_one(post).inserted_id
-
-        url = r"https://i.imgur.com/4pWGt0W.gif"
+        doc = await asyncio.to_thread(
+            lambda: posts.find_one_and_update(
+                {"tag": "counterPharmercy"},
+                {
+                    "$inc": {"valor": 1},
+                    "$set": {"date": datetime.datetime.utcnow()},
+                    "$setOnInsert": {"tag": "counterPharmercy"},
+                },
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+        )
+        counter = int(doc["valor"])
 
         embed = discord.Embed(
             type='rich', title='😭',
             colour=0x7CC77C, description=f'Já morreram {counter} pandas',
         )
-        embed.set_image(url=url)
+        file = discord.File('Img/Img_in/panda.gif', filename='panda.gif')
+        embed.set_image(url='attachment://panda.gif')
 
         await interaction.followup.send(
-            embed=embed,
+            embed=embed, file=file,
         )
         await self.client.log(f"\tDone!")
 
@@ -2142,7 +2427,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     async def god_func(
         self, interaction: discord.Interaction,
         person: discord.Member,
-    ):
+    ) -> None:
         author = await self.client.log_command_call(
             interaction, person=person.id
         )
@@ -2150,21 +2435,9 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
 
         counterName = str(person.id)
 
-        res = trashVariables.getVarFromDb(
-            self.client.dbs['db_trash_var'], counterName, 'God_Counter'
-        )
-
-        if (res is not None):
-            counter = int(res['Variable']) + 1
-            trashVariables.deleteFromDb(
-                self.client.dbs['db_trash_var'], counterName, 'God_Counter'
-            )
-        else:
-            counter = 1
-
-        trashVariables.addToDb(
-            self.client.dbs['db_trash_var'], counterName,
-            counter, 'God_Counter',
+        counter = await asyncio.to_thread(
+            trashVariables.incrementVarInDb,
+            self.client.dbs['db_trash_var'], counterName, 1, 'God_Counter',
         )
 
         await interaction.followup.send(
@@ -2196,16 +2469,23 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     async def count_variable_check_func(
         self, interaction: discord.Interaction,
         variable: str,
-    ):
+    ) -> None:
         author = await self.client.log_command_call(
             interaction, variable=variable
         )
         await interaction.response.defer(ephemeral=False, thinking=True)
 
-        variable = variable.lower()
+        variable = variable.strip().lower()
+        if not (1 <= len(variable) <= 64):
+            await interaction.followup.send(
+                'Invalid variable name (must be 1-64 characters).',
+                ephemeral=True,
+            )
+            return
 
-        res = trashVariables.getVarFromDb(
-            self.client.dbs['db_trash_var'], variable, 'Variable_Counter'
+        res = await asyncio.to_thread(
+            trashVariables.getVarFromDb,
+            self.client.dbs['db_trash_var'], variable, 'Variable_Counter',
         )
 
         if (res is not None):
@@ -2217,6 +2497,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             content=(f'Hey, <@!{author.id}>\n'
                      f'Counter [{variable.capitalize()}]: {counter}'),
             ephemeral=False,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
         await self.client.log(
             f"\tCounter [{variable.capitalize()}]: {counter}"
@@ -2234,35 +2515,30 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     async def count_variable_add_func(
         self, interaction: discord.Interaction,
         variable: str, number: Optional[int] = 1,
-    ):
+    ) -> None:
         author = await self.client.log_command_call(
             interaction, variable=variable, number=number
         )
         await interaction.response.defer(ephemeral=False, thinking=True)
 
-        variable = variable.lower()
-
-        res = trashVariables.getVarFromDb(
-            self.client.dbs['db_trash_var'], variable, 'Variable_Counter'
-        )
-
-        if (res is not None):
-            counter = int(res['Variable']) + number
-            trashVariables.deleteFromDb(
-                self.client.dbs['db_trash_var'], variable, 'Variable_Counter'
+        variable = variable.strip().lower()
+        if not (1 <= len(variable) <= 64):
+            await interaction.followup.send(
+                'Invalid variable name (must be 1-64 characters).',
+                ephemeral=True,
             )
-        else:
-            counter = number
+            return
 
-        trashVariables.addToDb(
-            self.client.dbs['db_trash_var'], variable,
-            counter, 'Variable_Counter',
+        counter = await asyncio.to_thread(
+            trashVariables.incrementVarInDb,
+            self.client.dbs['db_trash_var'], variable, number, 'Variable_Counter',
         )
 
         await interaction.followup.send(
             content=(f'Hey, <@!{author.id}>\n'
                      f'Counter [{variable.capitalize()}]: {counter}'),
             ephemeral=False,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
         await self.client.log(
             f"\tCounter [{variable.capitalize()}]: {counter}"
@@ -2280,35 +2556,35 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     async def count_variable_set_func(
         self, interaction: discord.Interaction,
         variable: str, number: int,
-    ):
+    ) -> None:
         author = await self.client.log_command_call(
             interaction, variable=variable, number=number
         )
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        variable = variable.lower()
+        if not (await self.client.validate_admin(interaction)):
+            await self.client.log('\tAccess denied on /count set.')
+            await interaction.followup.send('Access denied.', ephemeral=True)
+            return
 
-        res = trashVariables.getVarFromDb(
-            self.client.dbs['db_trash_var'], variable, 'Variable_Counter'
-        )
-
-        if (res is not None):
-            counter = number
-            trashVariables.deleteFromDb(
-                self.client.dbs['db_trash_var'], variable, 'Variable_Counter'
+        variable = variable.strip().lower()
+        if not (1 <= len(variable) <= 64):
+            await interaction.followup.send(
+                'Invalid variable name (must be 1-64 characters).',
+                ephemeral=True,
             )
-        else:
-            counter = number
+            return
 
-        trashVariables.addToDb(
-            self.client.dbs['db_trash_var'], variable,
-            counter, 'Variable_Counter',
+        counter = await asyncio.to_thread(
+            trashVariables.setVarInDb,
+            self.client.dbs['db_trash_var'], variable, number, 'Variable_Counter',
         )
 
         await interaction.followup.send(
             content=(f'Hey, <@!{str(author.id)}>\n'
                      f'Counter [{str(variable).capitalize()}]: {counter}'),
             ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
         await self.client.log(
             f"\tCounter [{str(variable).capitalize()}]: {counter}"
@@ -2330,20 +2606,19 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
     )
     async def currency_list_func(
         self, interaction: discord.Interaction,
-    ):
+    ) -> None:
         """- Lists all currencies;"""
         await self.client.log_command_call(interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        try:
-            last_update = self.client.aux_vars['converter'].lastUpdate
-            seconds_since = (last_update - datetime.datetime.now()).seconds
-        except AttributeError:
-            seconds_since = 0
-
-        if (self.client.aux_vars['converter'] is None
-                or seconds_since > 3600):
-            self.client.aux_vars['converter'] = getCurrency.CurrencyConverter()
+        if (
+            self.client.aux_vars['converter'] is None
+            or (time.monotonic() - self._currency_fetched_at) > 3600
+        ):
+            self.client.aux_vars['converter'] = await asyncio.to_thread(
+                getCurrency.CurrencyConverter, self._http
+            )
+            self._currency_fetched_at = time.monotonic()
 
         await interaction.followup.send(
             embeds=self.client.aux_vars['converter'].embedsOfCurrencies,
@@ -2367,7 +2642,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         self, interaction: discord.Interaction,
         source: str, dest: str,
         value: Optional[float] = 1.0,
-    ):
+    ) -> None:
         await self.client.log_command_call(
             interaction, source=source, dest=dest, value=value
         )
@@ -2376,16 +2651,16 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         source = source.upper()
         dest = dest.upper()
 
-        # Create another converter if it was used more than 1 hour ago or
+        # Create another converter if it was fetched more than 1 hour ago or
         # if it was never created
-        try:
-            last_update = self.client.aux_vars['converter'].lastUpdate
-            seconds_since = (last_update - datetime.datetime.now()).seconds
-        except AttributeError:
-            seconds_since = 0
-        if (self.client.aux_vars['converter'] is None
-                or seconds_since > 3600):
-            self.client.aux_vars['converter'] = getCurrency.CurrencyConverter()
+        if (
+            self.client.aux_vars['converter'] is None
+            or (time.monotonic() - self._currency_fetched_at) > 3600
+        ):
+            self.client.aux_vars['converter'] = await asyncio.to_thread(
+                getCurrency.CurrencyConverter, self._http
+            )
+            self._currency_fetched_at = time.monotonic()
 
         converter = self.client.aux_vars['converter']
 
@@ -2429,5 +2704,5 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         )
 
 
-async def setup(client):
+async def setup(client: Any) -> None:
     await client.add_cog(MainCog(client))

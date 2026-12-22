@@ -1,18 +1,20 @@
+import io
+import os
 import discord
 from discord.ext import commands
 
-from typing import Optional
+from typing import Any, Optional
 
 
 class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
-    def __init__(self, client, admin_guild):
+    def __init__(self, client: Any, admin_guild: discord.Guild) -> None:
         super().__init__()
         self.client = client
         self.admin_guild = admin_guild
 
 
     @commands.Cog.listener()
-    async def on_command_error(self, ctx: commands.Context, error):
+    async def on_command_error(self, ctx: commands.Context[Any], error: Exception) -> None:
         """A cog Error Handler for our commands."""
 
         # We don't need to track if the command was not found
@@ -75,6 +77,7 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
     admin_group = discord.app_commands.Group(
         name='admin',
         description=('Admin group commands. Send /help admin for help.'),
+        default_permissions=discord.Permissions(administrator=True),
     )
 
 
@@ -85,18 +88,34 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
     )
     @discord.app_commands.describe(
     )
-    async def getlog_func(self, interaction: discord.Interaction):
+    async def getlog_func(self, interaction: discord.Interaction) -> None:
         await self.client.log_command_call(interaction)
 
         if not (await self.client.validate_admin(interaction)):
             await self.client.log('\tAccess denied.')
+            await interaction.response.send_message('Access denied.', ephemeral=True)
             return
 
-        with open('log.txt', 'rb') as fp:
-            file = discord.File(fp, filename='Log_virus.txt')
+        if not os.path.isfile('log.txt'):
+            await interaction.response.send_message('Log file not found.', ephemeral=True)
+            return
+
+        max_bytes = 2 * 1024 * 1024
+        file_size = os.path.getsize('log.txt')
+        if file_size > max_bytes:
+            with open('log.txt', 'rb') as fp:
+                fp.seek(-max_bytes, os.SEEK_END)
+                data = fp.read()
+            file = discord.File(io.BytesIO(data), filename='Log_virus.txt')
             await interaction.response.send_message(
                 file=file, ephemeral=True,
             )
+        else:
+            with open('log.txt', 'rb') as fp:
+                file = discord.File(fp, filename='Log_virus.txt')
+                await interaction.response.send_message(
+                    file=file, ephemeral=True,
+                )
         await self.client.log(f'\tDone!')
 
 
@@ -106,34 +125,35 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
     )
     @discord.app_commands.describe(
     )
-    async def update_links_func(self, interaction: discord.Interaction):
+    async def update_links_func(self, interaction: discord.Interaction) -> None:
         await self.client.log_command_call(interaction)
 
         if not (await self.client.validate_admin(interaction)):
             await self.client.log('\tAccess denied.')
+            await interaction.response.send_message('Access denied.', ephemeral=True)
             return
 
         try:
-            await self.log('\tSyncing tree [GLOBAL].')
-            await self.tree.sync()
+            await self.client.log('\tSyncing tree [GLOBAL].')
+            await self.client.tree.sync()
         except discord.HTTPException as e:
-            await self.log(f'\tCouldn\'t sync tree [GLOBAL]. {e}')
+            await self.client.log(f'\tCouldn\'t sync tree [GLOBAL]. {e}')
         except discord.CommandSyncFailure as e:
-            await self.log(f'\tCouldn\'t sync tree [GLOBAL]. {e}')
+            await self.client.log(f'\tCouldn\'t sync tree [GLOBAL]. {e}')
         except discord.Forbidden as e:
-            await self.log(f'Invalid permissions for tree [GLOBAL]. {e}')
+            await self.client.log(f'Invalid permissions for tree [GLOBAL]. {e}')
 
         # Tries to sync tree commands for all guilds on startup
-        for guild in self.guilds:
+        for guild in self.client.guilds:
             try:
-                await self.log(f'\tSyncing tree {guild.name} [{guild.id}].')
-                await self.tree.sync(guild=guild)
+                await self.client.log(f'\tSyncing tree {guild.name} [{guild.id}].')
+                await self.client.tree.sync(guild=guild)
             except discord.HTTPException:
-                await self.log(
+                await self.client.log(
                     f'\tCouldn\'t sync tree {guild.name} [{guild.id}]'
                 )
             except discord.Forbidden:
-                await self.log(
+                await self.client.log(
                     f'Invalid permissions for tree {guild.name} [{guild.id}]'
                 )
 
@@ -148,11 +168,12 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
     )
     @discord.app_commands.describe(
     )
-    async def close_func(self, interaction: discord.Interaction):
+    async def close_func(self, interaction: discord.Interaction) -> None:
         await self.client.log_command_call(interaction)
 
         if not (await self.client.validate_admin(interaction)):
             await self.client.log('\tAccess denied.')
+            await interaction.response.send_message('Access denied.', ephemeral=True)
             return
 
         await self.client.log('\tGoodbye!')
@@ -167,9 +188,10 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
     )
     @discord.app_commands.describe(
     )
-    async def sync(self, interaction: discord.Interaction):
+    async def sync(self, interaction: discord.Interaction) -> None:
         if not (await self.client.validate_admin(interaction)):
             await self.client.log('\tAccess denied.')
+            await interaction.response.send_message('Access denied.', ephemeral=True)
             return
 
         try:
@@ -214,11 +236,12 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
     async def fixpresence_func(
         self, interaction: discord.Interaction,
         gamename: Optional[str] = None,
-    ):
+    ) -> None:
         await self.client.log_command_call(interaction)
 
         if not (await self.client.validate_admin(interaction)):
             await self.client.log('\tAccess denied.')
+            await interaction.response.send_message('Access denied.', ephemeral=True)
             return
 
         if not gamename:
@@ -250,7 +273,7 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
         except Exception as e:
             await self.client.log(f"\tUnexpected error on /admin fix. [{e}]")
             await interaction.response.send_message(
-                f'\tUnknown error [{e}].', ephemeral=True,
+                'An unexpected error occurred while updating presence.', ephemeral=True,
             )
 
 
@@ -264,11 +287,12 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
     async def profile_func(
         self, interaction: discord.Interaction,
         nickname: str,
-    ):
+    ) -> None:
         await self.client.log_command_call(interaction)
 
         if not (await self.client.validate_admin(interaction)):
             await self.client.log('\tAccess denied.')
+            await interaction.response.send_message('Access denied.', ephemeral=True)
             return
 
         try:
@@ -281,7 +305,7 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
         except Exception as e:
             await self.client.log(f"\tCouldn't update profile. [{e}]")
             await interaction.response.send_message(
-                f'\tUnknown error [{e}].', ephemeral=True,
+                'An unexpected error occurred while updating profile.', ephemeral=True,
             )
 
 
@@ -291,16 +315,18 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
     )
     @discord.app_commands.describe(
     )
-    async def cmon_func(self, interaction: discord.Interaction):
+    async def cmon_func(self, interaction: discord.Interaction) -> None:
         await self.client.log_command_call(interaction)
 
         if not (await self.client.validate_admin(interaction)):
             await self.client.log('\tAccess denied.')
+            await interaction.response.send_message('Access denied.', ephemeral=True)
             return
 
         channel = self.client.get_channel(interaction)
         if (channel is None):
             await self.client.log(f"\tNo voice channel.")
+            await interaction.response.send_message('No voice channel found.', ephemeral=True)
             return
 
         await channel.connect()
@@ -316,11 +342,12 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
     )
     @discord.app_commands.describe(
     )
-    async def gtfo_func(self, interaction: discord.Interaction):
+    async def gtfo_func(self, interaction: discord.Interaction) -> None:
         await self.client.log_command_call(interaction)
 
         if not (await self.client.validate_admin(interaction)):
             await self.client.log('\tAccess denied.')
+            await interaction.response.send_message('Access denied.', ephemeral=True)
             return
 
         voice_clients = self.client.voice_clients
@@ -334,7 +361,7 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
         )
 
 
-async def setup(client):
+async def setup(client: Any) -> None:
     server_id = client.aux_vars['admin_svr_id']
     guild = await client.fetch_guild(int(server_id))
     await client.log(f'Selected Guild ID for admin {server_id} [{guild.name}].')

@@ -7,7 +7,10 @@ import sys
 import asyncio
 import datetime
 import io
+import logging
+from logging.handlers import RotatingFileHandler
 import subprocess
+from typing import Any, Optional, Union
 
 # Discord
 import discord
@@ -33,7 +36,7 @@ load_dotenv(encoding='latin-1')
 # Client class
 class MyClient(commands.Bot):
     # Enviroment variables and auxiliary variables
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         intents = discord.Intents.default()
         intents.members = True
         intents.message_content = True
@@ -47,7 +50,25 @@ class MyClient(commands.Bot):
             case_insensitive=True,
             intents=intents,
             help_command=None,
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False,
+                roles=False,
+                users=True,
+            ),
         )
+
+        self._audit_logger = logging.getLogger("bot_audit")
+        self._audit_logger.setLevel(logging.INFO)
+        self._audit_logger.propagate = False
+        if not self._audit_logger.handlers:
+            audit_handler = RotatingFileHandler(
+                filename='log.txt',
+                maxBytes=5 * 1024 * 1024,
+                backupCount=3,
+                encoding='utf-8',
+            )
+            audit_handler.setFormatter(logging.Formatter('%(message)s'))
+            self._audit_logger.addHandler(audit_handler)
 
         self.dbs = {}
 
@@ -117,15 +138,18 @@ class MyClient(commands.Bot):
         )
 
         self.aux_vars['voice_cooldowns'] = {}
+        self._voice_locks: dict[int, asyncio.Lock] = {}
+        self._voice_pending: dict[int, int] = {}
 
-    async def setup_hook(self):
+    async def setup_hook(self) -> None:
         """Loads every cog necessary"""
+        self.tree.on_error = self.on_app_command_error
         await self.log(f'Initializing MainCog.')
         await self.load_extension("cogs.mainCog")
         await self.log(f'Initializing AdminCog.')
         await self.load_extension("cogs.adminCog")
 
-    async def on_ready(self):
+    async def on_ready(self) -> None:
         horario = {datetime.datetime.utcnow()}
         stringS = ("\n_________________New session "
                    f"({horario})_________________\n")
@@ -154,28 +178,29 @@ class MyClient(commands.Bot):
 
         await self.log('\tDone!')
 
-    async def log(self, message, printMessage=True):
-        with open('log.txt', "a", encoding="utf-8") as file:
-            file.write(f"[LOG]({datetime.datetime.utcnow()}): ")
-            file.write(f"{message}\n")
+    async def log(self, message: Any, printMessage: bool = True) -> None:
+        sanitized = str(message).replace('\r', '\\r').replace('\n', '\\n')
+        timestamp = datetime.datetime.utcnow()
+        entry = f"[LOG]({timestamp}): {sanitized}"
+        self._audit_logger.info(entry)
 
         if (printMessage):
             try:
                 print(
-                    (f'[LOG]'
-                     f'({datetime.datetime.utcnow()}): '
-                     f'[{message}].'),
+                    f'[LOG]({timestamp}): [{sanitized}].',
                     file=sys.stderr,
                 )
             except Exception as e:
                 print(
-                    (f'[EXCEPTION ON PRINT]'
-                     f'({datetime.datetime.utcnow()}): '
-                     f'[{e}].'),
+                    f'[EXCEPTION ON PRINT]({timestamp}): [{e}].',
                     file=sys.stderr,
                 )
 
-    async def log_command_call(self, interaction, **kwargs):
+    async def log_command_call(
+        self,
+        interaction: Union[discord.Interaction, commands.Context[Any]],
+        **kwargs: Any,
+    ) -> Union[discord.User, discord.Member]:
         if isinstance(interaction, discord.Interaction):
             author = interaction.user
         elif isinstance(interaction, commands.Context):
@@ -192,7 +217,107 @@ class MyClient(commands.Bot):
 
         return author
 
-    async def audioDisconnect(self, voiceClient):
+    @staticmethod
+    def _compute_queue_speed(pending: int) -> float:
+        if pending <= 1:
+            return 1.0
+        return min(2.5, 1.0 + 0.25 * (pending - 1))
+
+    @staticmethod
+    def _build_atempo_filter(speed: float) -> str:
+        speed = max(0.5, min(4.0, float(speed)))
+        filters = []
+        remaining = speed
+        while remaining > 2.0:
+            filters.append("atempo=2.0")
+            remaining /= 2.0
+        filters.append(f"atempo={remaining:.3f}")
+        return ",".join(filters)
+
+    def get_voice_lock(self, guild_id: int) -> asyncio.Lock:
+        lock = self._voice_locks.get(guild_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._voice_locks[guild_id] = lock
+        return lock
+
+    async def play_audio_in_channel(
+        self,
+        channel: Optional[discord.VoiceChannel],
+        file_path: str,
+        auto_speed: bool = True,
+    ) -> Optional[discord.VoiceClient]:
+        """Play audio concurrently across guilds, queuing requests per guild."""
+        if channel is None:
+            await self.log('\tNo channel provided to connect.')
+            return None
+
+        guild_id = channel.guild.id
+        self._voice_pending[guild_id] = self._voice_pending.get(guild_id, 0) + 1
+        decremented = False
+        voice_client = None
+
+        try:
+            async with self.get_voice_lock(guild_id):
+                try:
+                    pending = self._voice_pending.get(guild_id, 1)
+                    speed = self._compute_queue_speed(pending) if auto_speed else 1.0
+                    buf = await self.buffer_audio(file_path, speed=speed)
+                    buf.seek(0)
+
+                    voice_client = channel.guild.voice_client
+                    if voice_client is None or not voice_client.is_connected():
+                        try:
+                            voice_client = await channel.connect(timeout=5)
+                        except Exception as e:
+                            await self.log(f"\tRaised exception connecting to channel. [{e}]")
+                            return None
+                    elif voice_client.channel is None or voice_client.channel.id != channel.id:
+                        await voice_client.move_to(channel)
+
+                    source = discord.FFmpegOpusAudio(buf, pipe=True)
+                    done = asyncio.Event()
+                    loop = asyncio.get_running_loop()
+                    play_errors = []
+
+                    def _after_play(err: Optional[Exception]) -> None:
+                        if err:
+                            play_errors.append(err)
+                        loop.call_soon_threadsafe(done.set)
+
+                    if speed > 1.0:
+                        await self.log(
+                            f'\tPlaying "{file_path}" inside channel [{channel}] '
+                            f'at {speed:.2f}x (queue={pending}).'
+                        )
+                    else:
+                        await self.log(f'\tPlaying "{file_path}" inside channel [{channel}].')
+
+                    voice_client.play(source, after=_after_play)
+                    await done.wait()
+
+                    if play_errors:
+                        await self.log(f"\tPlayback error: [{play_errors[0]}]")
+                    return voice_client
+                finally:
+                    decremented = True
+                    remaining = self._voice_pending.get(guild_id, 1) - 1
+                    if remaining <= 0:
+                        self._voice_pending.pop(guild_id, None)
+                        if voice_client is not None and voice_client.is_connected():
+                            await self.log('\tAudio playback ended. Disconnecting')
+                            await voice_client.disconnect()
+                    else:
+                        self._voice_pending[guild_id] = remaining
+        finally:
+            if not decremented:
+                remaining = self._voice_pending.get(guild_id, 1) - 1
+                if remaining <= 0:
+                    self._voice_pending.pop(guild_id, None)
+                else:
+                    self._voice_pending[guild_id] = remaining
+
+    async def audioDisconnect(self, voiceClient: discord.VoiceClient) -> None:
         # Function to async disconnect from voiceClient
         while voiceClient.is_playing():
             await asyncio.sleep(1)
@@ -200,7 +325,12 @@ class MyClient(commands.Bot):
 
         await voiceClient.disconnect()
 
-    def checkForAudio(self, audioname, check_db, audioFolder=""):
+    def checkForAudio(
+        self,
+        audioname: str,
+        check_db: Any,
+        audioFolder: str = "",
+    ) -> bool:
         # Checks if audio is downloaded in bot folder
         if (not os.path.isfile(f'Audio/{audioFolder}' + audioname)):
             audio = usersAudioManager.getAudioFromDb(check_db, audioname)
@@ -214,7 +344,7 @@ class MyClient(commands.Bot):
 
         return True  # File exists
 
-    async def validate_admin(self, interaction):
+    async def validate_admin(self, interaction: Any) -> int:
         """Checks if user can use admin commands"""
         if isinstance(interaction, discord.Interaction):
             author = interaction.user
@@ -227,11 +357,17 @@ class MyClient(commands.Bot):
             )
             return 0
 
-        if (str(author.id) == str(self.aux_vars['currentOwner'])):
+        owner = self.aux_vars.get('currentOwner')
+        if not owner:
+            return 0
+        if (str(author.id) == str(owner)):
             return 1
         return 0
 
-    def get_channel(self, interaction):
+    def get_channel(
+        self,
+        interaction: discord.Interaction,
+    ) -> Optional[discord.VoiceChannel]:
         author = interaction.user
         if (isinstance(author, discord.User)):
             for server in self.guilds:
@@ -246,7 +382,7 @@ class MyClient(commands.Bot):
 
         return None
 
-    async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
+    async def on_command_error(self, ctx: commands.Context[Any], error: commands.CommandError) -> None:
         """
         Global error handler for commands.
         """
@@ -265,11 +401,46 @@ class MyClient(commands.Bot):
         else:
             await self.log(f"An unexpected error occurred: `{error}`")
 
-    async def buffer_audio(self, path: str) -> io.BytesIO:
+    async def on_app_command_error(
+        self, interaction: discord.Interaction, error: discord.app_commands.AppCommandError
+    ) -> None:
+        """Global error handler for application (slash) commands."""
+        if isinstance(error, discord.app_commands.CommandInvokeError):
+            error = error.original
+
+        if isinstance(error, discord.app_commands.CommandOnCooldown):
+            msg = f"Command on cooldown. Try again in {error.retry_after:.1f}s."
+        elif isinstance(error, discord.app_commands.MissingPermissions):
+            msg = "You don't have permission to use this command."
+        else:
+            await self.log(f"[APP_CMD_ERROR] {type(error).__name__}: {error}")
+            msg = "An unexpected error occurred while executing this command."
+
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except Exception as send_err:
+            await self.log(f"[APP_CMD_ERROR] Failed to send error response: {send_err}")
+
+    async def buffer_audio(self, path: str, speed: float = 1.0) -> io.BytesIO:
         """Convert audio to opus in memory for fast playback (cross-platform)."""
-        def run_ffmpeg():
+        audio_root = os.path.realpath("Audio")
+        resolved_path = os.path.realpath(path)
+        if os.path.commonpath([audio_root, resolved_path]) != audio_root:
+            raise ValueError("Audio path is outside the allowed Audio directory.")
+        if not os.path.isfile(resolved_path):
+            raise ValueError("Audio file does not exist.")
+
+        cmd = ["ffmpeg", "-i", resolved_path]
+        if abs(speed - 1.0) > 1e-3:
+            cmd.extend(["-filter:a", self._build_atempo_filter(speed)])
+        cmd.extend(["-f", "opus", "pipe:1"])
+
+        def run_ffmpeg() -> bytes:
             return subprocess.run(
-                ["ffmpeg", "-i", path, "-f", "opus", "pipe:1"],
+                cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 check=True
@@ -278,8 +449,20 @@ class MyClient(commands.Bot):
         data = await asyncio.to_thread(run_ffmpeg)
         return io.BytesIO(data)
 
+    def _prune_voice_cooldowns(self, now: datetime.datetime) -> None:
+        cooldowns = self.aux_vars['voice_cooldowns']
+        if len(cooldowns) > 200:
+            expired = [k for k, ts in cooldowns.items() if (now - ts).total_seconds() >= 300]
+            for k in expired:
+                cooldowns.pop(k, None)
+
     # Event on_voice_state_update
-    async def on_voice_state_update(self, member, before, after):
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
         authorFile = f'{str(member.id)}.mp3'
 
         if (after.channel is not None and before.channel is None):
@@ -295,6 +478,7 @@ class MyClient(commands.Bot):
 
             cooldown_key = f'{member.id}_{after.channel.id}_{authorFile}'
             now = datetime.datetime.utcnow()
+            self._prune_voice_cooldowns(now)
             if cooldown_key in self.aux_vars['voice_cooldowns']:
                 elapsed = (now - self.aux_vars['voice_cooldowns'][cooldown_key]).total_seconds()
                 if elapsed < 300:  # 5 minutos de cooldown
@@ -314,32 +498,25 @@ class MyClient(commands.Bot):
             await self.log(f'\tIt triggered a sound.')
 
             await self.log(f'\tOpening "{authorFile}".')
-            # Pre-buffer the file in memory (async, non-blocking)
-            buf = await self.buffer_audio(f'Audio/Users/{authorFile}')
-            buf.seek(0)
-            source = discord.FFmpegOpusAudio(buf, pipe=True)
-            
-            try:
-                voiceClient = await after.channel.connect(timeout=5)
-            except Exception as e:
-                await self.log(f"\tRaised exception. [{e}]")
-                return
-
-            voiceClient.play(source)
-
-            await self.audioDisconnect(voiceClient)
+            await self.play_audio_in_channel(after.channel, f'Audio/Users/{authorFile}')
 
         elif (after.channel is None and before.channel is not None):
+            now = datetime.datetime.utcnow()
             cooldown_key = f'{member.id}_{before.channel.id}_{authorFile}'
-            self.aux_vars['voice_cooldowns'][cooldown_key] = datetime.datetime.utcnow()
+            self.aux_vars['voice_cooldowns'][cooldown_key] = now
+            self._prune_voice_cooldowns(now)
 
 
-def main():
-    import logging
-    handler = logging.FileHandler(filename='discord.log', encoding='utf-8', mode='w')
+def main() -> None:
+    handler = RotatingFileHandler(
+        filename='discord.log',
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
+        encoding='utf-8',
+    )
 
     client = MyClient()
-    client.run(os.environ.get('token'), log_handler=handler, root_logger=True, log_level=logging.DEBUG)
+    client.run(os.environ.get('token'), log_handler=handler, root_logger=True, log_level=logging.INFO)
 
 
 if __name__ == '__main__':

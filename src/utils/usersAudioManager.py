@@ -1,24 +1,26 @@
-import pymongo
 import datetime
+from typing import Any, Optional, Union
+from pymongo.database import Database
+from utils.mongoClient import get_client
 
 
-def connect(dbUsr, dbPss, dbName):
-    client = pymongo.MongoClient(
-        f"mongodb+srv://{dbUsr}:{dbPss}@{dbName}.mongodb.net/test?retryWrites=true&w=majority"
-    )
+def connect(
+    dbUsr: Optional[str],
+    dbPss: Optional[str],
+    dbName: Optional[str],
+) -> Database[Any]:
+    client = get_client(dbUsr, dbPss, dbName)
     db = client.AudioUsers
     return db
 
 
-# def getUserList(db):
-#     posts = db.posts
-#     query = {"tag": "ListUsers"}
-#     listOb = posts.find_one(query)
-#     return listOb["list"]
-
-
-def addToDb(db, Name, AudioStr, nameUser=""):
-    post = {
+def addToDb(
+    db: Database[Any],
+    Name: str,
+    AudioStr: bytes,
+    nameUser: str = "",
+) -> None:
+    post: dict[str, Any] = {
         "Name": Name,
         "Audio": AudioStr,
         "nameUser": nameUser,
@@ -28,7 +30,7 @@ def addToDb(db, Name, AudioStr, nameUser=""):
     posts.insert_one(post).inserted_id
 
 
-def getAll(db):
+def getAll(db: Database[Any]) -> None:
     cursor = db['posts'].find({})
     for document in cursor:
         try:
@@ -36,10 +38,10 @@ def getAll(db):
             AudioStr = document['Audio']
             convertStringToAudio(AudioStr, "Audio/Users/", user)
         except Exception as e:
-            print(f"\tNot an audio document. Tag: {document['tag']}. [{e}]")
+            print(f"\tNot an audio document. Tag: {document.get('tag')}. [{e}]")
 
 
-def deleteFromDb(db, Name):
+def deleteFromDb(db: Database[Any], Name: str) -> int:
     posts = db.posts
     query = {"Name": Name}
     if (posts.find_one(query) is not None):
@@ -51,39 +53,34 @@ def deleteFromDb(db, Name):
         return 1
 
 
-def getAudioFromDb(db, Name):
+def getAudioFromDb(db: Database[Any], Name: str) -> Union[bytes, int]:
     posts = db.posts
     query = {"Name": Name}
     user = posts.find_one(query)
     if (user is not None):
         print("\t\tDownloading audio:", query["Name"])
         return user["Audio"]
-    else:
-        # print("No such user:", query["Name"])
-        pass
     return -1
 
 
-def convertAudioToString(AudioName):
-    f = open(AudioName, 'rb')
-    s = f.read()
-    f.close()
-    return s
+def convertAudioToString(AudioName: str) -> bytes:
+    with open(AudioName, 'rb') as f:
+        return f.read()
 
 
-def convertStringToAudio(string, path, name):
+def convertStringToAudio(string: bytes, path: str, name: str) -> int:
     print('\t\tConverting', name, 'audio from string to mp3.')
-    f = open(f'{path}{name}', 'wb')
-    f.write(string)
-    f.close()
+    with open(f'{path}{name}', 'wb') as f:
+        f.write(string)
     return 0
 
 
-def addUser(db, discordName):
+def addUser(db: Database[Any], discordName: str) -> None:
     deleteFromDb(db, discordName)
     try:
         audioStr = convertAudioToString(f"Audio/Users/{discordName}")
     except Exception as e:
         print(f"\tInvalid name: {discordName}. [{e}]")
+        return
 
     addToDb(db, discordName, audioStr)

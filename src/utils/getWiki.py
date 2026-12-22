@@ -1,8 +1,9 @@
+from typing import Any, Optional, Union
 import wikipedia
 
 
-def getEmbedImage(images, term, title):
-    link = None
+def getEmbedImage(images: list[str], term: str, title: str) -> Optional[str]:
+    link: Optional[str] = None
     words = term.split(' ')
     words2 = title.split(' ')
     for url in images:
@@ -25,7 +26,11 @@ def getEmbedImage(images, term, title):
     return link
 
 
-def getWiki(term, sentences, language='en'):
+def getWiki(
+    term: str,
+    sentences: int,
+    language: str = 'en',
+) -> tuple[Union[str, int], Union[str, int, None], Any]:
     wikipedia.set_lang(language)
     try:
         page = wikipedia.page(term)
@@ -47,7 +52,10 @@ def getWiki(term, sentences, language='en'):
     return (content, link, page)
 
 
-def getWikiSimple(term, sentences):
+def getWikiSimple(
+    term: str,
+    sentences: int,
+) -> tuple[Union[str, int], Union[str, int, None], Any]:
     wikipedia.set_lang('simple')
     try:
         page = wikipedia.page(term)

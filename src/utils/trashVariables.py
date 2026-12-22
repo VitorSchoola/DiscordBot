@@ -1,17 +1,27 @@
-import pymongo
 import datetime
+from typing import Any, Optional
+from pymongo import ReturnDocument
+from pymongo.database import Database
+from utils.mongoClient import get_client
 
 
-def connect(dbUsr, dbPss, dbName):
-    client = pymongo.MongoClient(
-        f"mongodb+srv://{dbUsr}:{dbPss}@{dbName}.mongodb.net/test?retryWrites=true&w=majority"
-    )
+def connect(
+    dbUsr: Optional[str],
+    dbPss: Optional[str],
+    dbName: Optional[str],
+) -> Database[Any]:
+    client = get_client(dbUsr, dbPss, dbName)
     db = client.TrashVariables
     return db
 
 
-def addToDb(db, name, variable, variableTag='Name'):
-    post = {
+def addToDb(
+    db: Database[Any],
+    name: str,
+    variable: Any,
+    variableTag: str = 'Name',
+) -> None:
+    post: dict[str, Any] = {
         variableTag: name,
         "Variable": variable,
         "date": datetime.datetime.now()
@@ -21,7 +31,11 @@ def addToDb(db, name, variable, variableTag='Name'):
     print(f'\tSaved variable: {variableTag} : {post[variableTag]}')
 
 
-def deleteFromDb(db, name, variableTag='Name'):
+def deleteFromDb(
+    db: Database[Any],
+    name: str,
+    variableTag: str = 'Name',
+) -> int:
     posts = db.posts
     query = {variableTag: name}
     print(f"\tTrying to delete post: {query}")
@@ -34,7 +48,11 @@ def deleteFromDb(db, name, variableTag='Name'):
         return 1
 
 
-def getVarFromDb(db, name, variableTag='Name'):
+def getVarFromDb(
+    db: Database[Any],
+    name: str,
+    variableTag: str = 'Name',
+) -> Optional[dict[str, Any]]:
     posts = db.posts
     query = {variableTag: name}
     user = posts.find_one(query)
@@ -44,4 +62,40 @@ def getVarFromDb(db, name, variableTag='Name'):
     else:
         print("\tNo such variable:", query[variableTag])
         return None
-    return None
+
+
+def incrementVarInDb(
+    db: Database[Any],
+    name: str,
+    delta: int = 1,
+    variableTag: str = 'Name',
+) -> int:
+    doc = db.posts.find_one_and_update(
+        {variableTag: name},
+        {
+            "$inc": {"Variable": delta},
+            "$set": {"date": datetime.datetime.now()},
+            "$setOnInsert": {variableTag: name},
+        },
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    return int(doc["Variable"])
+
+
+def setVarInDb(
+    db: Database[Any],
+    name: str,
+    value: int,
+    variableTag: str = 'Name',
+) -> int:
+    doc = db.posts.find_one_and_update(
+        {variableTag: name},
+        {
+            "$set": {"Variable": value, "date": datetime.datetime.now()},
+            "$setOnInsert": {variableTag: name},
+        },
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    return int(doc["Variable"])

@@ -1,32 +1,33 @@
-import pymongo
 import datetime
 import random
+from typing import Any, Optional, Union
+from pymongo.database import Database
+from utils.mongoClient import get_client
 
 
-def connect(dbUsr, dbPss, dbName):
-    client = pymongo.MongoClient(
-        f"mongodb+srv://{dbUsr}:{dbPss}@{dbName}.mongodb.net/test?retryWrites=true&w=majority"
-    )
+def connect(
+    dbUsr: Optional[str],
+    dbPss: Optional[str],
+    dbName: Optional[str],
+) -> Database[Any]:
+    client = get_client(dbUsr, dbPss, dbName)
     db = client.AudioList
     return db
 
 
-def convertAudioToString(AudioName):
-    f = open(AudioName, 'rb')
-    s = f.read()
-    f.close()
-    return s
+def convertAudioToString(AudioName: str) -> bytes:
+    with open(AudioName, 'rb') as f:
+        return f.read()
 
 
-def convertStringToAudio(string, path, name):
+def convertStringToAudio(string: bytes, path: str, name: str) -> int:
     print(f'\tConverting {name} audio from string to mp3.')
-    f = open(str(path) + str(name), 'wb')
-    f.write(string)
-    f.close()
+    with open(str(path) + str(name), 'wb') as f:
+        f.write(string)
     return 0
 
 
-def getRandomAudio(db):
+def getRandomAudio(db: Database[Any]) -> Union[str, int]:
     N = db.posts.count_documents({})
     R = random.randint(0, N - 1)
     randomEle = db.posts.find(
@@ -35,13 +36,13 @@ def getRandomAudio(db):
     randomEle = randomEle[0]
     if (randomEle is not None):
         print(f"\tRandomizing audio: {randomEle['Name']}")
-        return (randomEle['Name'])
+        return str(randomEle['Name'])
     else:
         print(f"\tError in element: {randomEle}")
     return -1
 
 
-def getAudioFromDb(db, Name):
+def getAudioFromDb(db: Database[Any], Name: str) -> Union[bytes, int]:
     posts = db.posts
     query = {"Name": Name}
     user = posts.find_one(query)
@@ -53,8 +54,8 @@ def getAudioFromDb(db, Name):
     return -1
 
 
-def getAllInfo(db):
-    listInfo = dict()
+def getAllInfo(db: Database[Any]) -> dict[str, list[Any]]:
+    listInfo: dict[str, list[Any]] = dict()
     cursor = db['posts'].find(
         {}, {"Name": 1, "Creator": 1, 'date': 1}
     )
@@ -70,8 +71,8 @@ def getAllInfo(db):
     return listInfo
 
 
-def getAll(db):
-    listInfo = dict()
+def getAll(db: Database[Any]) -> dict[str, list[Any]]:
+    listInfo: dict[str, list[Any]] = dict()
     cursor = db['posts'].find({})
     for document in cursor:
         try:
@@ -87,8 +88,13 @@ def getAll(db):
     return listInfo
 
 
-def addToDb(db, Name, AudioStr, author_id):
-    post = {
+def addToDb(
+    db: Database[Any],
+    Name: str,
+    AudioStr: bytes,
+    author_id: str,
+) -> dict[str, Any]:
+    post: dict[str, Any] = {
         "Name": Name,
         "Audio": AudioStr,
         'Creator': author_id,
@@ -99,7 +105,7 @@ def addToDb(db, Name, AudioStr, author_id):
     return post
 
 
-def deleteFromDb(db, Name):
+def deleteFromDb(db: Database[Any], Name: str) -> int:
     posts = db.posts
     query = {"Name": Name}
     if (posts.find_one(query) is not None):

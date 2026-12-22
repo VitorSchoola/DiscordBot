@@ -1,5 +1,6 @@
 import requests
 import datetime
+from typing import Optional
 
 import discord
 
@@ -7,9 +8,12 @@ from thefuzz import process
 
 
 class CurrencyConverter():
-    def __init__(self):
+    def __init__(self, session: Optional[requests.Session] = None) -> None:
         url = 'https://api.exchangerate-api.com/v4/latest/USD'
-        self.data = requests.get(url).json()
+        http = session or requests
+        response = http.get(url, timeout=10)
+        response.raise_for_status()
+        self.data = response.json()
         self.currencies = self.data['rates']
         self.lastUpdateInt = self.data['time_last_updated']
         self.lastUpdate = datetime.datetime.fromtimestamp(self.lastUpdateInt)
@@ -270,90 +274,84 @@ class CurrencyConverter():
             ["Zambia", "ZMW Zambian kwacha", "ZM", "ZMW"],
             ["Zimbabwe", "ZWL Zimbabwe dollar", "ZW", "ZWL"]]
 
-        currencies_codes = []
-        for i, item in enumerate(self.allCountries):
-            currencies_codes.append(item[3])
+        self._countries = []
+        self._currency_names = []
+        self._codes = []
+        self._currency_codes = []
+        self._code_to_entry = {}
+
+        for item in self.allCountries:
+            country, currency_name, code, curr_code = item
+            self._countries.append(country)
+            self._currency_names.append(currency_name)
+            self._codes.append(code)
+            self._currency_codes.append(curr_code)
+            self._code_to_entry.setdefault(curr_code, item)
 
         text = sorted(list(self.currencies.keys()))
         texts = []
         texts_msg = ''
         for item in text:
-            try:
-                if (len(texts_msg) >= 4096):
-                    texts.append(texts_msg)
-                    texts_msg = ''
-                texts_msg += f'{item} {self.allCountries[currencies_codes.index(item)][0]}\n'
-            except ValueError:  # Didn't find country
-                pass
+            entry = self._code_to_entry.get(item)
+            if entry is None:
+                continue
+            if (len(texts_msg) >= 4000):
+                texts.append(texts_msg)
+                texts_msg = ''
+            texts_msg += f'{item} {entry[0]}\n'
         texts.append(texts_msg)
         embeds = []
         for idx, item in enumerate(texts):
             embeds.append(
                 discord.Embed(
                     type='rich',
-                    title=f'💰🌏 List of currencies [{idx}/{len(embeds)}] 🌏💰',
+                    title=f'💰🌏 List of currencies [{idx + 1}/{len(texts)}] 🌏💰',
                     colour=0x78FF78, description=item,
                 )
             )
         self.embedsOfCurrencies = embeds
 
-    def getFromList(self, currency):
-        countries = []
-        currencies = []
-        codes = []
-        currencies_codes = []
+    def getFromList(self, currency: str) -> list[str]:
+        entry = self._code_to_entry.get(currency)
+        if entry is None:
+            raise ValueError(f'{currency} is not in list')
+        return list(entry)
 
-        for i, item in enumerate(self.allCountries):
-            countries.append(item[0])
-            currencies.append(item[1])
-            codes.append(item[2])
-            currencies_codes.append(item[3])
-
-        i = currencies_codes.index(currency)
-
-        return [countries[i], currencies[i], codes[i], currencies_codes[i]]
-
-    def getCurrency(self, text):
+    def getCurrency(self, text: str) -> list[str]:
         search = text
-        answers = []
-
-        countries = []
-        currencies = []
-        codes = []
-        currencies_codes = []
-
-        for i, item in enumerate(self.allCountries):
-            countries.append(item[0])
-            currencies.append(item[1])
-            codes.append(item[2])
-            currencies_codes.append(item[3])
-
-        answers.append(process.extractOne(search, countries))
-        answers.append(process.extractOne(search, currencies))
+        answers = [
+            process.extractOne(search, self._countries),
+            process.extractOne(search, self._currency_names),
+        ]
         if (len(text) == 2):
-            answers.append(process.extractOne(search, codes))
+            answers.append(process.extractOne(search, self._codes))
         if (len(text) == 3):
-            answers.append(process.extractOne(search, currencies_codes))
+            answers.append(process.extractOne(search, self._currency_codes))
 
         answer = ['', 0]
         for answer_list in answers:
-            if answer_list[1] > answer[1]:
+            if answer_list and answer_list[1] > answer[1]:
                 answer = answer_list
 
         try:
-            i = countries.index(answer[0])
+            i = self._countries.index(answer[0])
         except ValueError:
             try:
-                i = currencies.index(answer[0])
+                i = self._currency_names.index(answer[0])
             except ValueError:
                 try:
-                    i = codes.index(answer[0])
+                    i = self._codes.index(answer[0])
                 except ValueError:
-                    i = currencies_codes.index(answer[0])
+                    i = self._currency_codes.index(answer[0])
 
-        return [countries[i], currencies[i], codes[i], currencies_codes[i]]
+        return list(self.allCountries[i])
 
-    def convert(self, from_currency, to_currency, amount=1):
+    def convert(
+        self,
+        from_currency: str,
+        to_currency: str,
+        amount: float = 1,
+    ) -> float:
         if (from_currency != 'USD'):
             try:
                 amount = amount / self.currencies[from_currency]
@@ -366,7 +364,7 @@ class CurrencyConverter():
         return amount
 
 
-def main():
+def main() -> None:
     converter = CurrencyConverter()
     searched = converter.getCurrency('Peso')
     print(searched)
