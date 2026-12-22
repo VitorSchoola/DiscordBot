@@ -94,7 +94,7 @@ class MyClient(commands.Bot):
             'ar': 'arabic', 'hy': 'armenian', 'az': 'azerbaijani',
             'eu': 'basque', 'be': 'belarusian', 'bn': 'bengali',
             'bs': 'bosnian', 'bg': 'bulgarian', 'ca': 'catalan',
-            'ceb': 'cebuano', 'ny': 'chichewa', 'zh-cn': 'chinese',
+            'ceb': 'cebuano', 'ny': 'chichewa',
             'zh-cn': 'chinese (simplified)', 'zh-tw': 'chinese (traditional)',
             'co': 'corsican', 'hr': 'croatian', 'cs': 'czech',
             'da': 'danish', 'nl': 'dutch', 'en': 'english',
@@ -133,8 +133,15 @@ class MyClient(commands.Bot):
         self.dbs['db_audios'] = listAudioManager.connect(dbUsr, dbPss, dbName)
         self.dbs['db_trash_var'] = trashVariables.connect(dbUsr, dbPss, dbName)
 
+        usersAudioManager.ensureIndexes(self.dbs['db_users'])
+        listAudioManager.ensureIndexes(self.dbs['db_audios'])
+        trashVariables.ensureIndexes(self.dbs['db_trash_var'])
+
         self.aux_vars['audioInfos'] = listAudioManager.getAllInfo(
             self.dbs['db_audios']
+        )
+        self.aux_vars['userAudios']: set[str] = usersAudioManager.getAllNames(
+            self.dbs['db_users']
         )
 
         self.aux_vars['voice_cooldowns'] = {}
@@ -262,8 +269,12 @@ class MyClient(commands.Bot):
                 try:
                     pending = self._voice_pending.get(guild_id, 1)
                     speed = self._compute_queue_speed(pending) if auto_speed else 1.0
-                    buf = await self.buffer_audio(file_path, speed=speed)
-                    buf.seek(0)
+                    resolved_path = self.validate_audio_path(file_path)
+                    ffmpeg_options = (
+                        f"-filter:a {self._build_atempo_filter(speed)}"
+                        if abs(speed - 1.0) > 1e-3
+                        else None
+                    )
 
                     voice_client = channel.guild.voice_client
                     if voice_client is None or not voice_client.is_connected():
@@ -275,7 +286,7 @@ class MyClient(commands.Bot):
                     elif voice_client.channel is None or voice_client.channel.id != channel.id:
                         await voice_client.move_to(channel)
 
-                    source = discord.FFmpegOpusAudio(buf, pipe=True)
+                    source = discord.FFmpegOpusAudio(resolved_path, options=ffmpeg_options)
                     done = asyncio.Event()
                     loop = asyncio.get_running_loop()
                     play_errors = []
@@ -337,6 +348,7 @@ class MyClient(commands.Bot):
             if (audio == -1):  # File not downloaded and doesn't exists in db
                 return False
             else:  # Found file inside db
+                os.makedirs(f'Audio/{audioFolder}', exist_ok=True)
                 usersAudioManager.convertStringToAudio(
                     audio, f'Audio/{audioFolder}', audioname
                 )
@@ -424,14 +436,18 @@ class MyClient(commands.Bot):
         except Exception as send_err:
             await self.log(f"[APP_CMD_ERROR] Failed to send error response: {send_err}")
 
-    async def buffer_audio(self, path: str, speed: float = 1.0) -> io.BytesIO:
-        """Convert audio to opus in memory for fast playback (cross-platform)."""
+    def validate_audio_path(self, path: str) -> str:
         audio_root = os.path.realpath("Audio")
         resolved_path = os.path.realpath(path)
         if os.path.commonpath([audio_root, resolved_path]) != audio_root:
             raise ValueError("Audio path is outside the allowed Audio directory.")
         if not os.path.isfile(resolved_path):
             raise ValueError("Audio file does not exist.")
+        return resolved_path
+
+    async def buffer_audio(self, path: str, speed: float = 1.0) -> io.BytesIO:
+        """Convert audio to opus in memory for fast playback (cross-platform)."""
+        resolved_path = self.validate_audio_path(path)
 
         cmd = ["ffmpeg", "-i", resolved_path]
         if abs(speed - 1.0) > 1e-3:
@@ -488,12 +504,17 @@ class MyClient(commands.Bot):
                     )
                     return
 
-            dont_have = not self.checkForAudio(
-                audioname=authorFile, check_db=self.dbs['db_users'],
-                audioFolder='Users/'
+            if authorFile not in self.aux_vars['userAudios']:
+                return
+
+            has_audio = await asyncio.to_thread(
+                self.checkForAudio,
+                authorFile,
+                self.dbs['db_users'],
+                'Users/',
             )
 
-            if (dont_have):
+            if not has_audio:
                 return
             await self.log(f'\tIt triggered a sound.')
 

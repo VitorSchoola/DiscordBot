@@ -1,4 +1,5 @@
 import datetime
+import os
 import random
 from typing import Any, Optional, Union
 from pymongo.database import Database
@@ -15,6 +16,13 @@ def connect(
     return db
 
 
+def ensureIndexes(db: Database[Any]) -> None:
+    try:
+        db['posts'].create_index("Name", sparse=True)
+    except Exception as e:
+        print(f"\tCouldn't ensure index on AudioList.posts. [{e}]")
+
+
 def convertAudioToString(AudioName: str) -> bytes:
     with open(AudioName, 'rb') as f:
         return f.read()
@@ -22,6 +30,8 @@ def convertAudioToString(AudioName: str) -> bytes:
 
 def convertStringToAudio(string: bytes, path: str, name: str) -> int:
     print(f'\tConverting {name} audio from string to mp3.')
+    if path:
+        os.makedirs(path, exist_ok=True)
     with open(str(path) + str(name), 'wb') as f:
         f.write(string)
     return 0
@@ -108,10 +118,9 @@ def addToDb(
 def deleteFromDb(db: Database[Any], Name: str) -> int:
     posts = db.posts
     query = {"Name": Name}
-    if (posts.find_one(query) is not None):
+    result = posts.delete_one(query)
+    if result.deleted_count > 0:
         print("    Deleting post:", query["Name"])
-        posts.delete_one(query)
         return 0
-    else:
-        print("    No such user:", query["Name"])
-        return 1
+    print("    No such user:", query["Name"])
+    return 1

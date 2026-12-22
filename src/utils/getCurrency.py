@@ -4,7 +4,7 @@ from typing import Optional
 
 import discord
 
-from thefuzz import process
+from rapidfuzz import process, utils
 
 
 class CurrencyConverter():
@@ -319,32 +319,25 @@ class CurrencyConverter():
 
     def getCurrency(self, text: str) -> list[str]:
         search = text
-        answers = [
-            process.extractOne(search, self._countries),
-            process.extractOne(search, self._currency_names),
-        ]
-        if (len(text) == 2):
-            answers.append(process.extractOne(search, self._codes))
-        if (len(text) == 3):
-            answers.append(process.extractOne(search, self._currency_codes))
+        choice_lists = [self._countries, self._currency_names]
+        if len(text) == 2:
+            choice_lists.append(self._codes)
+        if len(text) == 3:
+            choice_lists.append(self._currency_codes)
 
-        answer = ['', 0]
-        for answer_list in answers:
-            if answer_list and answer_list[1] > answer[1]:
-                answer = answer_list
+        best_score = -1.0
+        best_idx = 0
+        for choices in choice_lists:
+            match = process.extractOne(
+                search,
+                choices,
+                processor=utils.default_process,
+            )
+            if match is not None and match[1] > best_score:
+                best_score = match[1]
+                best_idx = match[2]
 
-        try:
-            i = self._countries.index(answer[0])
-        except ValueError:
-            try:
-                i = self._currency_names.index(answer[0])
-            except ValueError:
-                try:
-                    i = self._codes.index(answer[0])
-                except ValueError:
-                    i = self._currency_codes.index(answer[0])
-
-        return list(self.allCountries[i])
+        return list(self.allCountries[best_idx])
 
     def convert(
         self,

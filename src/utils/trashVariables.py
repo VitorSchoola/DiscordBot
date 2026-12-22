@@ -15,6 +15,14 @@ def connect(
     return db
 
 
+def ensureIndexes(db: Database[Any]) -> None:
+    for field in ("Name", "Variable_Counter", "God_Counter"):
+        try:
+            db['posts'].create_index(field, sparse=True)
+        except Exception as e:
+            print(f"\tCouldn't ensure index '{field}' on TrashVariables.posts. [{e}]")
+
+
 def addToDb(
     db: Database[Any],
     name: str,
@@ -39,13 +47,12 @@ def deleteFromDb(
     posts = db.posts
     query = {variableTag: name}
     print(f"\tTrying to delete post: {query}")
-    if (posts.find_one(query) is not None):
-        posts.delete_one(query)
+    result = posts.delete_one(query)
+    if result.deleted_count > 0:
         print('\t\t> Successfuly deleted post.')
         return 0
-    else:
-        print(f"\t\t> No such variable: {query[variableTag]}")
-        return 1
+    print(f"\t\t> No such variable: {query[variableTag]}")
+    return 1
 
 
 def getVarFromDb(

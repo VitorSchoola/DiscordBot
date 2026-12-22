@@ -33,7 +33,7 @@ from pydub import AudioSegment
 from gtts import gTTS
 
 # Etc.
-from thefuzz import fuzz
+from rapidfuzz import fuzz
 
 from deep_translator import GoogleTranslator
 
@@ -783,7 +783,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
                     )
                     embeds.append(embed)
                 else:
-                    embeds.append(embed=discord.Embed(
+                    embeds.append(discord.Embed(
                                   type='rich', title='No admin cog',
                                   colour=0xAA89FF, description=''))
 
@@ -1393,9 +1393,11 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         audioname = f'Chovendo{R}.wav'
 
         if (not os.path.isfile(f'Audio/Audio_in/Chovendo/{audioname}')):
-            res = trashVariables.getVarFromDb(
-                db=self.client.dbs['db_trash_var'],
-                name=audioname, variableTag='Name',
+            res = await asyncio.to_thread(
+                trashVariables.getVarFromDb,
+                self.client.dbs['db_trash_var'],
+                audioname,
+                'Name',
             )
             if (res is None):
                 await interaction.followup.send(
@@ -1406,8 +1408,11 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
                     "\tUnexpected error when obtaining audio."
                 )
                 return
-            listAudioManager.convertStringToAudio(
-                res['Variable'], 'Audio/Audio_in/Chovendo/', audioname
+            await asyncio.to_thread(
+                listAudioManager.convertStringToAudio,
+                res['Variable'],
+                'Audio/Audio_in/Chovendo/',
+                audioname,
             )
 
         await self.playAudio(channel, f'Audio/Audio_in/Chovendo/{audioname}')
@@ -1696,18 +1701,19 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             return
         else:
             await self.client.log('Converting audio to string')
-            stringAudio = usersAudioManager.convertAudioToString(
-                f"Audio/Users/{author.id}.mp3"
+            stringAudio = await asyncio.to_thread(
+                usersAudioManager.convertAudioToString,
+                f"Audio/Users/{author.id}.mp3",
             )
-            await self.client.log('Deleting previous audio from db')
-            usersAudioManager.deleteFromDb(
-                self.client.dbs['db_users'], f'{str(author.id)}.mp3'
+            await self.client.log('Saving audio to db')
+            await asyncio.to_thread(
+                usersAudioManager.upsertToDb,
+                self.client.dbs['db_users'],
+                f'{str(author.id)}.mp3',
+                stringAudio,
+                str(author),
             )
-            await self.client.log('Adding new audio to db')
-            usersAudioManager.addToDb(
-                self.client.dbs['db_users'], f'{str(author.id)}.mp3',
-                stringAudio, nameUser=str(author),
-            )
+            self.client.aux_vars['userAudios'].add(f'{author.id}.mp3')
 
             await interaction.followup.send(
                 content='Done!', ephemeral=True,
@@ -1726,11 +1732,13 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         author = await self.client.log_command_call(interaction)
         await interaction.response.defer(ephemeral=True, thinking=True)
 
-        if (
-            usersAudioManager.deleteFromDb(
-                self.client.dbs['db_users'], f'{author.id}.mp3'
-            )
-        ):
+        deleted = await asyncio.to_thread(
+            usersAudioManager.deleteFromDb,
+            self.client.dbs['db_users'],
+            f'{author.id}.mp3',
+        )
+        if deleted:
+            self.client.aux_vars['userAudios'].discard(f'{author.id}.mp3')
             await interaction.followup.send(
                 "You didn't have an audio 😘",
                 ephemeral=True,
@@ -1738,7 +1746,10 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             await self.client.log(f"\t{author} didn't have any audio.")
             return
         else:
-            os.remove(f'Audio/Users/{author.id}.mp3')
+            self.client.aux_vars['userAudios'].discard(f'{author.id}.mp3')
+            user_file = f'Audio/Users/{author.id}.mp3'
+            if os.path.exists(user_file):
+                os.remove(user_file)
             await interaction.followup.send(
                 "You were removed from the audio list. We'll miss you! 🥲",
                 ephemeral=True,
@@ -1867,9 +1878,12 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
                 os.makedirs('Audio/Audio_in', exist_ok=True)
                 os.replace(temp_out, dest_path)
 
-                post = listAudioManager.addToDb(
-                    self.client.dbs['db_audios'], f'{nameFile}.mp3',
-                    stringAudio, f'{author.id}',
+                post = await asyncio.to_thread(
+                    listAudioManager.addToDb,
+                    self.client.dbs['db_audios'],
+                    f'{nameFile}.mp3',
+                    stringAudio,
+                    f'{author.id}',
                 )
                 self.client.aux_vars['audioInfos'][post['Name']] = \
                     [post['Creator'], post['date']]
@@ -1933,8 +1947,10 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
                     f'\tCouldn\'t delete local file {nameFile}. [{e}]'
                 )
 
-            listAudioManager.deleteFromDb(
-                self.client.dbs['db_audios'], nameFile,
+            await asyncio.to_thread(
+                listAudioManager.deleteFromDb,
+                self.client.dbs['db_audios'],
+                nameFile,
             )
             self.client.aux_vars['audioInfos'].pop(nameFile, None)
 
@@ -2002,9 +2018,11 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             audio_name = self._choose_random(audio_keys).lower()[:-4]
 
         if user:
-            downloaded_file = self.client.checkForAudio(
-                audioname=audio_name, check_db=self.client.dbs['db_users'],
-                audioFolder='Users/',
+            downloaded_file = await asyncio.to_thread(
+                self.client.checkForAudio,
+                audio_name,
+                self.client.dbs['db_users'],
+                'Users/',
             )
         else:
             # Check if audio exists
@@ -2020,10 +2038,11 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
                 return
 
             # Tries to either download or use local file
-            downloaded_file = self.client.checkForAudio(
-                audioname=audio_name,
-                audioFolder='Audio_in/',
-                check_db=self.client.dbs['db_audios'],
+            downloaded_file = await asyncio.to_thread(
+                self.client.checkForAudio,
+                audio_name,
+                self.client.dbs['db_audios'],
+                'Audio_in/',
             )
 
         if not downloaded_file:
@@ -2125,9 +2144,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
         approx_lang = False
 
         # If language is not valid, get closer in list
-        if (language not in list(
-            self.client.aux_vars['language_list'].keys()
-        )):
+        if language not in self.client.aux_vars['language_list']:
             fratio = 0
             for key, value in self.client.aux_vars['language_list'].items():
                 fratio_1 = fuzz.ratio(language, key.lower())
@@ -2141,7 +2158,6 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
 
         uid = uuid.uuid4().hex
         raw_tts_path = f'Audio/Audio_aux/tts_{uid}.mp3'
-        proc_tts_path = f'Audio/Audio_aux/ptts_{uid}.mp3'
         os.makedirs('Audio/Audio_aux', exist_ok=True)
 
         try:
@@ -2162,11 +2178,9 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
                 )
                 return
 
-            shutil.copy(raw_tts_path, proc_tts_path)
-
             res = await self.process_audio(
                 interaction=interaction,
-                path_file=proc_tts_path,
+                path_file=raw_tts_path,
                 pitch_change=pitch_change,
                 wacky=wacky,
                 reverse=reverse,
@@ -2179,15 +2193,14 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
                 await self.client.log('\tError processing audio')
                 return
 
-            await self.playAudio(channel, proc_tts_path)
+            await self.playAudio(channel, raw_tts_path)
             await interaction.followup.send(
                 f'{"[Assuming language]"*approx_lang} Playing audio in {language}',
                 ephemeral=True,
             )
         finally:
-            for tmp_file in (raw_tts_path, proc_tts_path):
-                if os.path.exists(tmp_file):
-                    os.remove(tmp_file)
+            if os.path.exists(raw_tts_path):
+                os.remove(raw_tts_path)
 
 
     @tts_group.command(
@@ -2322,7 +2335,6 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
 
         uid = uuid.uuid4().hex
         raw_tts_path = f'Audio/Audio_aux/tr_tts_{uid}.mp3'
-        proc_tts_path = f'Audio/Audio_aux/ptr_tts_{uid}.mp3'
         os.makedirs('Audio/Audio_aux', exist_ok=True)
 
         try:
@@ -2345,11 +2357,9 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
                 )
                 return
 
-            shutil.copy(raw_tts_path, proc_tts_path)
-
             res = await self.process_audio(
                 interaction=interaction,
-                path_file=proc_tts_path,
+                path_file=raw_tts_path,
                 pitch_change=pitch_change,
                 wacky=wacky,
                 reverse=reverse,
@@ -2362,7 +2372,7 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
                 await self.client.log('\tError processing audio')
                 return
 
-            await self.playAudio(channel, proc_tts_path)
+            await self.playAudio(channel, raw_tts_path)
             await interaction.followup.send(
                 f'{msg}\nDone"',
                 ephemeral=False,
@@ -2370,9 +2380,8 @@ class MainCog(commands.Cog, name='Commands', command_attrs=dict(hidden=False)):
             )
             await self.client.log(f'\tDone!')
         finally:
-            for tmp_file in (raw_tts_path, proc_tts_path):
-                if os.path.exists(tmp_file):
-                    os.remove(tmp_file)
+            if os.path.exists(raw_tts_path):
+                os.remove(raw_tts_path)
 
 
     # STANDALONE COUNT FUNCTIONS #

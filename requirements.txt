@@ -9,7 +9,6 @@ pillow>=11.3.0
 pydub>=0.25.1
 gTTS>=2.5.4
 deep-translator>=1.11.4
-thefuzz>=0.22.1
 rapidfuzz>=3.13.0
 emoji>=2.14.1
 wikipedia>=1.4.0

@@ -1,4 +1,5 @@
 import datetime
+import os
 from typing import Any, Optional, Union
 from pymongo.database import Database
 from utils.mongoClient import get_client
@@ -12,6 +13,38 @@ def connect(
     client = get_client(dbUsr, dbPss, dbName)
     db = client.AudioUsers
     return db
+
+
+def ensureIndexes(db: Database[Any]) -> None:
+    try:
+        db['posts'].create_index("Name", sparse=True)
+    except Exception as e:
+        print(f"\tCouldn't ensure index on AudioUsers.posts. [{e}]")
+
+
+def getAllNames(db: Database[Any]) -> set[str]:
+    cursor = db['posts'].find({"Name": {"$exists": True}}, {"Name": 1})
+    return {str(doc['Name']) for doc in cursor if 'Name' in doc}
+
+
+def upsertToDb(
+    db: Database[Any],
+    Name: str,
+    AudioStr: bytes,
+    nameUser: str = "",
+) -> None:
+    db.posts.update_one(
+        {"Name": Name},
+        {
+            "$set": {
+                "Name": Name,
+                "Audio": AudioStr,
+                "nameUser": nameUser,
+                "date": datetime.datetime.now(),
+            }
+        },
+        upsert=True,
+    )
 
 
 def addToDb(
@@ -44,13 +77,12 @@ def getAll(db: Database[Any]) -> None:
 def deleteFromDb(db: Database[Any], Name: str) -> int:
     posts = db.posts
     query = {"Name": Name}
-    if (posts.find_one(query) is not None):
+    result = posts.delete_one(query)
+    if result.deleted_count > 0:
         print("\tDeleting post:", query["Name"])
-        posts.delete_one(query)
         return 0
-    else:
-        print("\t\tNo need to delete post:", query["Name"])
-        return 1
+    print("\t\tNo need to delete post:", query["Name"])
+    return 1
 
 
 def getAudioFromDb(db: Database[Any], Name: str) -> Union[bytes, int]:
@@ -70,6 +102,8 @@ def convertAudioToString(AudioName: str) -> bytes:
 
 def convertStringToAudio(string: bytes, path: str, name: str) -> int:
     print('\t\tConverting', name, 'audio from string to mp3.')
+    if path:
+        os.makedirs(path, exist_ok=True)
     with open(f'{path}{name}', 'wb') as f:
         f.write(string)
     return 0

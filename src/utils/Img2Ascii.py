@@ -70,25 +70,8 @@ def _render_braille(im: PIL.Image.Image, cols: int, rows: int) -> str:
     width = cols * 2
     height = rows * 4
     resized = im.resize((width, height), PIL.Image.Resampling.LANCZOS)
-    arr = np.asarray(resized, dtype=np.float32).copy()
-
-    # Floyd-Steinberg dithering for crisp detail and midtones
-    for y in range(height):
-        for x in range(width):
-            old_val = arr[y, x]
-            new_val = 255.0 if old_val >= 128.0 else 0.0
-            arr[y, x] = new_val
-            err = old_val - new_val
-            if x + 1 < width:
-                arr[y, x + 1] += err * (7.0 / 16.0)
-            if y + 1 < height:
-                if x > 0:
-                    arr[y + 1, x - 1] += err * (3.0 / 16.0)
-                arr[y + 1, x] += err * (5.0 / 16.0)
-                if x + 1 < width:
-                    arr[y + 1, x + 1] += err * (1.0 / 16.0)
-
-    binary = (arr >= 128.0).astype(np.uint16)
+    dithered = resized.convert('1', dither=PIL.Image.Dither.FLOYDSTEINBERG)
+    binary = np.asarray(dithered, dtype=np.bool_).astype(np.uint16)
     cells = binary.reshape(rows, 4, cols, 2).transpose(0, 2, 1, 3)
     masks = np.sum(cells * _BRAILLE_WEIGHTS, axis=(2, 3))
 

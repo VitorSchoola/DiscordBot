@@ -247,7 +247,6 @@ class AdminCog(commands.Cog, name='AdminCog', command_attrs=dict(hidden=True)):
         if not gamename:
             gamename = self.client.aux_vars['gameName']
 
-        self.client.clear()
         try:
             await self.client.change_presence(
                 activity=discord.Activity(
